@@ -825,6 +825,51 @@ local function ReadValue(instance, name)
     return nil
 end
 
+-- Trait attributes arrive in CamelCase with a Trait suffix (StaminaRegenTrait,
+-- MaxStaminaTrait, ...). Multi-word traits are shown as their initials so
+-- they stay readable in the ESP label: Stamina Regen -> SR, Max Stamina -> MS,
+-- Night Vision -> NV. Single-word traits keep their first letter.
+local function GetTraitAbbreviation(attributeName)
+    local name = tostring(attributeName)
+    local base = string.gsub(name, "[Tt][Rr][Aa][Ii][Tt]$", "")
+    if base == "" then
+        base = name
+    end
+
+    local words = {}
+    for chunk in string.gmatch(base, "[%w]+") do
+        local current = ""
+        local length = #chunk
+        for i = 1, length do
+            local ch = string.sub(chunk, i, i)
+            local prev = i > 1 and string.sub(chunk, i - 1, i - 1) or ""
+            local nextCh = i < length and string.sub(chunk, i + 1, i + 1) or ""
+            local isUpper = string.find(ch, "%u") ~= nil
+            local prevIsLowerOrDigit = string.find(prev, "[%l%d]") ~= nil
+            local prevIsUpper = string.find(prev, "%u") ~= nil
+            local nextIsLower = string.find(nextCh, "%l") ~= nil
+            if current ~= "" and isUpper and (prevIsLowerOrDigit or (prevIsUpper and nextIsLower)) then
+                table.insert(words, current)
+                current = ch
+            else
+                current = current .. ch
+            end
+        end
+        if current ~= "" then
+            table.insert(words, current)
+        end
+    end
+
+    if #words == 0 then
+        return string.upper(string.sub(base, 1, 1))
+    end
+    local letters = {}
+    for _, word in ipairs(words) do
+        table.insert(letters, string.upper(string.sub(word, 1, 1)))
+    end
+    return table.concat(letters)
+end
+
 local function GetAilmentsInfo(ailmentsFolder)
     local traitLetters = {}
     local isAggressive = false
@@ -837,11 +882,7 @@ local function GetAilmentsInfo(ailmentsFolder)
             for attributeName, attributeValue in pairs(attributes) do
                 local lowerName = string.lower(attributeName)
                 if string.find(lowerName, "trait") then
-                    local base = attributeName:gsub("[Tt][Rr][Aa][Ii][Tt]$", "")
-                    if base == "" then
-                        base = attributeName
-                    end
-                    table.insert(traitLetters, string.upper(string.sub(base, 1, 1)))
+                    table.insert(traitLetters, GetTraitAbbreviation(attributeName))
                 elseif string.find(lowerName, "aggro") or string.find(lowerName, "aggress") then
                     isAggressive = attributeValue ~= false
                 end
@@ -1726,7 +1767,16 @@ local function EnforceOOBWatchdog()
     if not Toggles.OOBWatchdog then
         return
     end
-    ClearAilmentAttribute(GetLocalAilmentsFolder(), "OutOfBounds")
+    local ailments = GetLocalAilmentsFolder()
+    if not ailments then
+        return
+    end
+    -- Only write when the ailment is actually present; SetAttribute(nil) on
+    -- every 0.1 s tick is wasted work while the player is in bounds.
+    local present = ailments:GetAttribute("OutOfBounds")
+    if present ~= nil then
+        ClearAilmentAttribute(ailments, "OutOfBounds")
+    end
 end
 
 -- // Namecall guard. The game caches remote wrappers, so a destroyed remote
@@ -1885,23 +1935,24 @@ local function IsRemoteWrapper(obj)
         and type(mt.__newindex) == "function"
 end
 
-local function GuardExistingRemoteWrappers()
-    if type(getgc) ~= "function" then
-        return 0
-    end
-    local guarded = 0
-    for _, obj in ipairs(getgc(true)) do
-        if IsRemoteWrapper(obj) then
-            local okName, name = pcall(function()
-                return obj.Name
-            end)
-            if okName and type(name) == "string" and GetGuardedRemoteKind(name) then
-                GuardRemoteWrapper(obj)
-                guarded = guarded + 1
-            end
-        end
-    end
-    return guarded
+-- Full heap sweeps (getgc(true)) take tens to hundreds of milliseconds in a
+-- long COS session because the GC heap holds hundreds of thousands of
+-- objects and keeps growing. Sweeping it inside one Heartbeat froze the
+-- client for a growing number of frames. The sweep is still done, but it is
+-- time-sliced: one getgc snapshot, then a few hundred objects per frame.
+local RemoteUtilsModule = nil
+local RemoteUtilsPatched = {}
+local WrapperScanQueue = nil
+local WrapperScanIndex = 1
+local RemoteWrapperScanConnection = nil
+
+local function IsRemoteUtilsModule(obj)
+    return typeof(obj) == "table"
+        and type(rawget(obj, "GetRemoteEvent")) == "function"
+        and type(rawget(obj, "GetRemoteFunction")) == "function"
+        and type(rawget(obj, "GetUnreliableRemoteEvent")) == "function"
+        and type(rawget(obj, "SetRemoteCallback")) == "function"
+        and type(rawget(obj, "ClearRemoteCallbacks")) == "function"
 end
 
 local function FindRemoteUtilsModule()
@@ -1909,20 +1960,13 @@ local function FindRemoteUtilsModule()
         return nil
     end
     for _, obj in ipairs(getgc(true)) do
-        if typeof(obj) == "table"
-            and type(rawget(obj, "GetRemoteEvent")) == "function"
-            and type(rawget(obj, "GetRemoteFunction")) == "function"
-            and type(rawget(obj, "GetUnreliableRemoteEvent")) == "function"
-            and type(rawget(obj, "SetRemoteCallback")) == "function"
-            and type(rawget(obj, "ClearRemoteCallbacks")) == "function" then
+        if IsRemoteUtilsModule(obj) then
             return obj
         end
     end
     return nil
 end
 
-local RemoteUtilsModule = nil
-local RemoteUtilsPatched = {}
 local function PatchRemoteUtils()
     if not RemoteUtilsModule then
         RemoteUtilsModule = FindRemoteUtilsModule()
@@ -1942,6 +1986,76 @@ local function PatchRemoteUtils()
         end
     end
     return true
+end
+
+local function HasRemoteUtilsModule()
+    return RemoteUtilsModule ~= nil
+end
+
+-- Queues a heap sweep. The getgc(true) snapshot itself is one C call; the
+-- expensive part (walking every object) happens in StepRemoteWrapperScan.
+local function QueueRemoteWrapperScan()
+    if WrapperScanQueue then
+        return false
+    end
+    if type(getgc) ~= "function" then
+        return false
+    end
+    WrapperScanQueue = getgc(true)
+    WrapperScanIndex = 1
+    return true
+end
+
+-- Guarding the game's existing remote wrappers and finding RemoteUtils if it
+-- was not loaded yet. Runs for at most budgetSeconds per call so it can be
+-- driven from Heartbeat without dropping a frame.
+local function StepRemoteWrapperScan(budgetSeconds)
+    local queue = WrapperScanQueue
+    if not queue then
+        return true
+    end
+    local deadline = os.clock() + (budgetSeconds or 0.0004)
+    local index = WrapperScanIndex
+    local count = #queue
+    local sinceCheck = 0
+    while index <= count do
+        local obj = queue[index]
+        if type(obj) == "table" then
+            if RemoteUtilsModule == nil and IsRemoteUtilsModule(obj) then
+                RemoteUtilsModule = obj
+                PatchRemoteUtils()
+            end
+            if IsRemoteWrapper(obj) then
+                local okName, name = pcall(function()
+                    return obj.Name
+                end)
+                if okName and type(name) == "string" and GetGuardedRemoteKind(name) then
+                    GuardRemoteWrapper(obj)
+                end
+            end
+        end
+        index = index + 1
+        sinceCheck = sinceCheck + 1
+        if sinceCheck >= 64 then
+            sinceCheck = 0
+            if os.clock() >= deadline then
+                break
+            end
+        end
+    end
+    WrapperScanIndex = index
+    if index > count then
+        WrapperScanQueue = nil
+        WrapperScanIndex = 1
+        return true
+    end
+    return false
+end
+
+local function GuardExistingRemoteWrappers()
+    QueueRemoteWrapperScan()
+    StepRemoteWrapperScan(math.huge)
+    return 0
 end
 
 local function UnpatchRemoteUtils()
@@ -1975,6 +2089,14 @@ end
 local function CleanupInstalledGuards()
     UnpatchRemoteUtils()
     UnguardRemoteWrappers()
+    if RemoteWrapperScanConnection then
+        pcall(function()
+            RemoteWrapperScanConnection:Disconnect()
+        end)
+        RemoteWrapperScanConnection = nil
+    end
+    WrapperScanQueue = nil
+    WrapperScanIndex = 1
     if Safety.RemoveNamecallHook then
         pcall(Safety.RemoveNamecallHook)
     end
@@ -2165,8 +2287,19 @@ RefreshNamecallHook()
 -- Guard the RemoteUtils wrapper path immediately as well. The namecall hook
 -- alone cannot see the game's self-damage fires because RemoteUtils calls the
 -- remote with an indexed method instead of a namecall.
+--
+-- PatchRemoteUtils wraps the module's factory functions, so every wrapper it
+-- hands out from now on is guarded at creation. The wrappers that already
+-- exist are swept in time slices from the Heartbeat (QueueRemoteWrapperScan /
+-- StepRemoteWrapperScan) instead of blocking the script at load. A fresh sweep
+-- is queued when the local character respawns, in case the game reloads its
+-- modules or creates new wrappers around a respawn.
 PatchRemoteUtils()
-GuardExistingRemoteWrappers()
+QueueRemoteWrapperScan()
+RemoteWrapperScanConnection = LocalPlayer.CharacterAdded:Connect(function()
+    PatchRemoteUtils()
+    QueueRemoteWrapperScan()
+end)
 
 Safety.EnforceMovementCleanse = EnforceMovementCleanse
 Safety.EnforceOOBWatchdog = EnforceOOBWatchdog
@@ -2176,6 +2309,9 @@ Safety.AilmentsFolder = nil
 Safety.RemoveNamecallHook = RemoveNamecallHook
 Safety.PatchRemoteUtils = PatchRemoteUtils
 Safety.GuardExistingRemoteWrappers = GuardExistingRemoteWrappers
+Safety.QueueRemoteWrapperScan = QueueRemoteWrapperScan
+Safety.StepRemoteWrapperScan = StepRemoteWrapperScan
+Safety.HasRemoteUtilsModule = HasRemoteUtilsModule
 Safety.UnpatchRemoteUtils = UnpatchRemoteUtils
 Safety.UnguardRemoteWrappers = UnguardRemoteWrappers
 Safety.CleanupInstalledGuards = CleanupInstalledGuards
@@ -3883,13 +4019,20 @@ TrackConnection(RunService.Heartbeat:Connect(function()
         end
     end
 
-    -- RemoteUtils creates a fresh wrapper table each time a remote is
-    -- requested (respawn, new module). Re-scan at a low frequency so those
-    -- wrappers stay guarded even if the module could not be patched.
-    if now >= (Safety.NextRemoteGuardTick or 0) then
-        Safety.NextRemoteGuardTick = now + 5
-        Safety.PatchRemoteUtils()
-        Safety.GuardExistingRemoteWrappers()
+    -- Remote wrapper sweep. This used to be a synchronous getgc(true) heap
+    -- walk every 5 seconds, which froze the client for longer and longer as
+    -- the session's GC heap grew. It now runs a few objects per frame, and a
+    -- full sweep is only queued at load and on respawn. While RemoteUtils has
+    -- not been found yet, keep retrying the slice scan every couple of seconds
+    -- so the module still gets patched as soon as it appears.
+    Safety.StepRemoteWrapperScan(0.0004)
+    if now >= (Safety.NextWrapperScanTick or 0) then
+        if Safety.HasRemoteUtilsModule() then
+            Safety.NextWrapperScanTick = math.huge
+        else
+            Safety.NextWrapperScanTick = now + 2
+            Safety.QueueRemoteWrapperScan()
+        end
     end
 
     UpdateESP()
@@ -5215,16 +5358,8 @@ local function BuildUI()
 
     -- CONFIG is library-owned. ApexLibraryPlus pins its own CONFIG tab with
     -- anti-AFK, the hide-key card, the shared accent picker, the mobile lock,
-    -- and the kill button; scripts must not create a second one.
-
-    local selected = pcall(function()
-        MyWindow:SelectTab("CONFIG", true)
-    end)
-    if not selected then
-        pcall(function()
-            MyWindow:SelectTab("CONFIG")
-        end)
-    end
+    -- and the kill button, and opens it as the landing tab itself; scripts
+    -- must not create or select a CONFIG tab.
 
     MyWindow:RegisterUnloadCallback(function()
         CleanupSession()
