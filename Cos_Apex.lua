@@ -1847,10 +1847,12 @@ local function StartPulseLoop()
 end
 
 -- // Survival HUD bars ------------------------------------------------
--- COS shows two oxygen-style meters: the legacy Default bar labelled BREATH
--- and the newer Oxygen bar labelled OXYGEN. The moisture bar is labelled
--- MOISTURE. Every matching bar is hidden while the matching infinite stat is
--- enabled, then restored to the state the game last wanted it in.
+-- COS shows two oxygen meters: the legacy Default bar labelled BREATH and the
+-- newer Oxygen bar labelled OXYGEN. Some creatures also have a Breath ability
+-- meter named Breath (also labelled BREATH); that one belongs to the ability
+-- and must stay visible. The moisture bar is labelled MOISTURE. Every matched
+-- stat bar is hidden while the matching infinite stat is enabled, then
+-- restored to the state the game last wanted it in.
 local HUDHiddenBars = {}
 local HUDBarsHidden = false
 
@@ -1874,10 +1876,12 @@ local function GetBarsByKind(barsFrame, kind)
             local barName = string.upper(bar.Name)
             local matched = false
             if kind == "Oxygen" then
+                -- The Breath ability meter is named "Breath" and shares the
+                -- BREATH label, so match by bar name instead of label alone
+                -- to leave that ability bar visible.
                 matched = string.find(barName, "OXYGEN", 1, true) ~= nil
                     or string.find(label, "OXYGEN", 1, true) ~= nil
                     or barName == "DEFAULT"
-                    or string.find(label, "BREATH", 1, true) ~= nil
             elseif kind == "Moisture" then
                 matched = string.find(barName, "MOISTURE", 1, true) ~= nil
                     or string.find(label, "MOISTURE", 1, true) ~= nil
@@ -4914,7 +4918,7 @@ local function BuildUI()
         )
         tab:CreateToggle(
             "INFINITE_OXYGEN",
-            "Keep the Oxygen attribute at a very high value and hide the OXYGEN and BREATH bars while enabled.",
+            "Keep the Oxygen attribute at a very high value and hide the OXYGEN and BREATH oxygen meters while enabled. Breath ability bars stay visible.",
             Toggles.InfiniteOxygen,
             BindToggle("InfiniteOxygen", function()
                 EnforceHUDVisibility()
