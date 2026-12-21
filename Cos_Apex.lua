@@ -1847,9 +1847,10 @@ local function StartPulseLoop()
 end
 
 -- // Survival HUD bars ------------------------------------------------
--- The game calls the oxygen bar "BREATH" and names it Default. The
--- moisture bar is named Moisture. Both are hidden only while the matching
--- infinite stat is enabled, then restored to the state they had before.
+-- COS shows two oxygen-style meters: the legacy Default bar labelled BREATH
+-- and the newer Oxygen bar labelled OXYGEN. The moisture bar is labelled
+-- MOISTURE. Every matching bar is hidden while the matching infinite stat is
+-- enabled, then restored to the state the game last wanted it in.
 local HUDHiddenBars = {}
 local HUDBarsHidden = false
 
@@ -1864,25 +1865,29 @@ local function GetBarsFrame(hudGui, frameName)
     return frame and frame:FindFirstChild("BarsFrame") or nil
 end
 
-local function GetBarByKind(barsFrame, kind)
+local function GetBarsByKind(barsFrame, kind)
+    local matches = {}
     for _, bar in ipairs(barsFrame:GetChildren()) do
         if bar:IsA("GuiObject") then
             local nameLabel = bar:FindFirstChild("NameLabel")
             local label = nameLabel and nameLabel:IsA("TextLabel") and string.upper(nameLabel.Text) or ""
+            local barName = string.upper(bar.Name)
+            local matched = false
             if kind == "Oxygen" then
-                if string.find(label, "BREATH", 1, true)
-                    or string.find(label, "OXYGEN", 1, true)
-                    or bar.Name == "Oxygen" then
-                    return bar
-                end
+                matched = string.find(barName, "OXYGEN", 1, true) ~= nil
+                    or string.find(label, "OXYGEN", 1, true) ~= nil
+                    or barName == "DEFAULT"
+                    or string.find(label, "BREATH", 1, true) ~= nil
             elseif kind == "Moisture" then
-                if string.find(label, "MOISTURE", 1, true) or bar.Name == "Moisture" then
-                    return bar
-                end
+                matched = string.find(barName, "MOISTURE", 1, true) ~= nil
+                    or string.find(label, "MOISTURE", 1, true) ~= nil
+            end
+            if matched then
+                matches[#matches + 1] = bar
             end
         end
     end
-    return nil
+    return matches
 end
 
 -- Resolved bar references are reused for two seconds instead of walking the
@@ -1898,13 +1903,22 @@ local function RefreshHUDBarCache(hudGui)
         local barsFrame = GetBarsFrame(hudGui, frameName)
         if barsFrame then
             HUDBarCache[frameName] = {
-                Oxygen = GetBarByKind(barsFrame, "Oxygen"),
-                Moisture = GetBarByKind(barsFrame, "Moisture")
+                Oxygen = GetBarsByKind(barsFrame, "Oxygen"),
+                Moisture = GetBarsByKind(barsFrame, "Moisture")
             }
         end
     end
     HUDBarCacheAt = os.clock()
     HUDBarCacheGui = hudGui
+end
+
+local function HUDBarListStale(list)
+    for _, bar in ipairs(list) do
+        if not bar.Parent then
+            return true
+        end
+    end
+    return false
 end
 
 local function GetHUDBarCache(hudGui)
@@ -1917,8 +1931,7 @@ local function GetHUDBarCache(hudGui)
     end
 
     for _, entry in pairs(HUDBarCache) do
-        if (entry.Oxygen and not entry.Oxygen.Parent)
-            or (entry.Moisture and not entry.Moisture.Parent) then
+        if HUDBarListStale(entry.Oxygen or {}) or HUDBarListStale(entry.Moisture or {}) then
             RefreshHUDBarCache(hudGui)
             break
         end
@@ -1980,6 +1993,9 @@ local function SetHUDHidden(bar, hide)
         if bar.Parent and bar.Visible ~= entry.Wanted then
             WriteBarVisible(entry, bar, entry.Wanted)
         end
+        if next(HUDHiddenBars) == nil then
+            HUDBarsHidden = false
+        end
     end
 end
 
@@ -2003,8 +2019,12 @@ local function EnforceHUDVisibility()
     for _, frameName in ipairs({ "Other", "Mobile" }) do
         local cached = cache[frameName]
         if cached then
-            SetHUDHidden(cached.Oxygen, Toggles.InfiniteOxygen)
-            SetHUDHidden(cached.Moisture, Toggles.InfiniteMoisture)
+            for _, bar in ipairs(cached.Oxygen or {}) do
+                SetHUDHidden(bar, Toggles.InfiniteOxygen)
+            end
+            for _, bar in ipairs(cached.Moisture or {}) do
+                SetHUDHidden(bar, Toggles.InfiniteMoisture)
+            end
         end
     end
 end
@@ -4894,15 +4914,19 @@ local function BuildUI()
         )
         tab:CreateToggle(
             "INFINITE_OXYGEN",
-            "Keep the Oxygen attribute at a very high value and hide the BREATH bar while enabled.",
+            "Keep the Oxygen attribute at a very high value and hide the OXYGEN and BREATH bars while enabled.",
             Toggles.InfiniteOxygen,
-            BindToggle("InfiniteOxygen")
+            BindToggle("InfiniteOxygen", function()
+                EnforceHUDVisibility()
+            end)
         )
         tab:CreateToggle(
             "INFINITE_MOISTURE",
             "Keep the Moisture attribute at a very high value and hide the MOISTURE bar while enabled.",
             Toggles.InfiniteMoisture,
-            BindToggle("InfiniteMoisture")
+            BindToggle("InfiniteMoisture", function()
+                EnforceHUDVisibility()
+            end)
         )
 
         tab:CreateSectionLabel("CLIMBING")
