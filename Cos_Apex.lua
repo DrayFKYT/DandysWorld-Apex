@@ -7,7 +7,7 @@
     The original 300px ScreenGui is replaced by the APEX terminal
     interface. Every original feature is preserved:
 
-      * [J] Instant Menu downward CFrame drop
+      * [J] Instant Return through the game's Return to Menu flow (works in combat)
       * Outline ESP for workspace.Characters
       * Minimap ESP (force every other player to Everyone)
       * Always Wall Climber
@@ -226,7 +226,7 @@ end
 
 -- // Feature state (defaults match the original script)
 local Toggles = {
-    InstantMenu = false,
+    InstantReturn = false,
     WalkSpeed = false,
     SprintSpeed = false,
     FlySpeed = false,
@@ -262,15 +262,12 @@ local Speeds = {
 
 local EXPLOIT_FLY_MAX = 100000
 
--- // The instant-menu drop is intentionally fixed. These values are no longer
--- exposed as controls or loaded from the config file.
-local DROP_DURATION = 1
-local DROP_SPEED = 1111111
-
 -- // Action keybinds owned by this script. false means "no key assigned".
 -- RagdollToggle is intentionally unbound by default; the player must bind it.
+-- InstantReturn reuses the old Instant Menu key (J); clear it with X to unbind.
 local Keybinds = {
-    RagdollToggle = false
+    RagdollToggle = false,
+    InstantReturn = "J"
 }
 
 local ESPSettings = {
@@ -415,6 +412,12 @@ local function LoadScriptConfig()
         end
         -- Legacy Ragdoll and Unragdoll keys are intentionally ignored so
         -- players must bind the new single toggle themselves.
+        local instantReturnKey = data.Keybinds.InstantReturn
+        if instantReturnKey == false then
+            Keybinds.InstantReturn = false
+        elseif IsValidKeyName(instantReturnKey) then
+            Keybinds.InstantReturn = instantReturnKey
+        end
     end
 end
 
@@ -440,7 +443,8 @@ local function SaveScriptConfig()
                 MaxDistance = ESPSettings.MaxDistance
             },
             Keybinds = {
-                RagdollToggle = Keybinds.RagdollToggle
+                RagdollToggle = Keybinds.RagdollToggle,
+                InstantReturn = Keybinds.InstantReturn
             },
             Colors = {}
         }
@@ -1218,9 +1222,24 @@ local function UpdateESP(force)
     end
 end
 
--- // Instant Menu (J) and Exploit Fly
-local InstantConnection = nil
-local DropInProgress = false
+-- // Instant Return (game Return buttons + optional keybind) and Exploit Fly
+-- COS handles Return to Menu through the four Return buttons in HUDGui. Each
+-- button is wrapped by the game's Button3D class, which listens on the button's
+-- UpperLabel and invokes wrapper.OnClick callbacks. HUDGui's native callback
+-- rejects combat/movement and then waits 10 seconds before calling
+-- SaveSelectionClient.Return(true). While InstantReturn is enabled we swap
+-- wrapper.OnClick for our own callback that calls the same Return(true) right
+-- away, without the combat/movement gate, and restore the originals on exit.
+local InstantReturn = {
+    SaveSelection = nil,
+    Button3D = nil,
+    Hooks = {},
+    NextSync = 0,
+    NextFallbackScan = 0,
+    BusyUntil = 0,
+    RetryToken = 0
+}
+
 local currentFlyPosition = nil
 local currentFlyRoot = nil
 local flyInputs = {
@@ -1237,44 +1256,557 @@ local function GetLocalRoot()
     return character and (character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")) or nil
 end
 
-local function StartInstantDrop(ignoreToggle)
-    local root = GetLocalRoot()
-    if not root or DropInProgress then
+local function GetInstantReturnFolder()
+    return ReplicatedStorage:FindFirstChild("_replicationFolder")
+end
+
+local function GetInstantReturnSaveSelection()
+    if InstantReturn.SaveSelection then
+        return InstantReturn.SaveSelection
+    end
+    local folder = GetInstantReturnFolder()
+    local module = folder and folder:FindFirstChild("SaveSelectionClient")
+    if not module then
+        return nil
+    end
+    local ok, result = pcall(require, module)
+    if ok and type(result) == "table" and type(result.Return) == "function" then
+        InstantReturn.SaveSelection = result
+        return result
+    end
+    return nil
+end
+
+local function GetInstantReturnButton3D()
+    if InstantReturn.Button3D then
+        return InstantReturn.Button3D
+    end
+    local folder = GetInstantReturnFolder()
+    local module = folder and folder:FindFirstChild("Button3D")
+    if not module then
+        return nil
+    end
+    local ok, result = pcall(require, module)
+    if ok and type(result) == "table" and type(result._getButtonFromInstance) == "function" then
+        InstantReturn.Button3D = result
+        return result
+    end
+    return nil
+end
+
+local RETURN_BUTTON_PATHS = {
+    { "SideFrame", "Mobile", "ButtonsFrame", "Return" },
+    { "SideFrame", "Other", "ButtonsFrame", "Return" },
+    { "MenuFrame", "Other", "BottomFrame", "Return" },
+    { "MenuFrame", "Mobile", "BottomFrame", "Return" }
+}
+
+local function GetInstantReturnButtons(allowScan)
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    local hudGui = playerGui and playerGui:FindFirstChild("HUDGui")
+    if not hudGui then
+        return nil, {}
+    end
+
+    local buttons = {}
+    local seen = {}
+    for _, path in ipairs(RETURN_BUTTON_PATHS) do
+        local node = hudGui
+        for _, name in ipairs(path) do
+            node = node and node:FindFirstChild(name)
+            if not node then
+                break
+            end
+        end
+        if node and not seen[node] and node:IsA("GuiButton") then
+            seen[node] = true
+            buttons[#buttons + 1] = node
+        end
+    end
+
+    if #buttons == 0 and allowScan then
+        for _, descendant in ipairs(hudGui:GetDescendants()) do
+            if descendant.Name == "Return" and descendant:IsA("GuiButton") and not seen[descendant] then
+                seen[descendant] = true
+                buttons[#buttons + 1] = descendant
+            end
+        end
+    end
+
+    return hudGui, buttons
+end
+
+-- HUDGui's Return handler sets NextReturnToMenu on its shared state table.
+-- Clear any pending vanilla countdown so it cannot fire a second Return later.
+local function CancelReturnCountdownForRecord(record)
+    local originalTable = record and record.OriginalOnClick
+    local originalClick = type(originalTable) == "table" and originalTable[1] or nil
+    if type(originalClick) ~= "function" then
+        return
+    end
+    local ok, upvalues = pcall(getupvalues, originalClick)
+    if not ok or type(upvalues) ~= "table" then
+        return
+    end
+    local buttonMap = upvalues[1]
+    if type(buttonMap) ~= "table" or type(rawget(buttonMap, "Return")) ~= "function" then
+        buttonMap = nil
+        for _, value in ipairs(upvalues) do
+            if type(value) == "table" and type(rawget(value, "Return")) == "function" then
+                buttonMap = value
+                break
+            end
+        end
+    end
+    local returnHandler = type(buttonMap) == "table" and rawget(buttonMap, "Return") or nil
+    if type(returnHandler) ~= "function" then
+        return
+    end
+    local ok2, handlerUpvalues = pcall(getupvalues, returnHandler)
+    if not ok2 or type(handlerUpvalues) ~= "table" then
+        return
+    end
+    for _, value in ipairs(handlerUpvalues) do
+        if type(value) == "table"
+            and (rawget(value, "MovingSignal") ~= nil or rawget(value, "NextReturnToMenu") ~= nil) then
+            if rawget(value, "NextReturnToMenu") ~= nil then
+                pcall(rawset, value, "NextReturnToMenu", nil)
+            end
+            return
+        end
+    end
+end
+
+local function CancelNativeReturnCountdown()
+    for _, record in pairs(InstantReturn.Hooks) do
+        CancelReturnCountdownForRecord(record)
+    end
+end
+
+-- Game-side Return/FlyStart lazily require shared modules. Executor threads can
+-- run at an elevated (RobloxScript) identity where requiring normal modules
+-- fails, so temporarily drop to regular script identity while the game's own
+-- function runs, then restore the caller's identity.
+local function CallSaveSelectionReturn(saveSelection)
+    local getIdentity = getidentity or getthreadidentity
+    local setIdentity = setidentity or setthreadidentity
+    local restoreIdentity = nil
+    if type(getIdentity) == "function" and type(setIdentity) == "function" then
+        local okId, current = pcall(getIdentity)
+        if okId and type(current) == "number" and current > 2 and pcall(setIdentity, 2) then
+            restoreIdentity = current
+        end
+    end
+    local ok, result = pcall(saveSelection.Return, true)
+    if restoreIdentity then
+        pcall(setIdentity, restoreIdentity)
+    end
+    return ok, result
+end
+
+local function TriggerInstantReturn()
+    if not SessionActive() or not Toggles.InstantReturn then
+        return false
+    end
+
+    local saveSelection = GetInstantReturnSaveSelection()
+    if not saveSelection then
+        SafeSetStatus("INSTANT_RETURN_UNAVAILABLE")
+        return false
+    end
+
+    if type(saveSelection.IsOpen) == "function" then
+        local okOpen, isOpen = pcall(saveSelection.IsOpen)
+        if okOpen and isOpen then
+            return false
+        end
+    end
+
+    local now = os.clock()
+    if now < InstantReturn.BusyUntil then
+        return false
+    end
+    InstantReturn.BusyUntil = now + 0.5
+    InstantReturn.RetryToken = InstantReturn.RetryToken + 1
+    local token = InstantReturn.RetryToken
+
+    CancelNativeReturnCountdown()
+
+    local ok, result = CallSaveSelectionReturn(saveSelection)
+    if ok and result == true then
+        SafeSetStatus("INSTANT_RETURN")
+        return true
+    end
+    if not ok then
+        warn("[Cos Apex] Instant Return error: " .. tostring(result))
+        SafeSetStatus("INSTANT_RETURN_FAILED")
+        return false
+    end
+
+    -- Return(true) returns nil while the game's transition guard is active or
+    -- a spawn is in progress. Retry briefly for the transition guard only.
+    local canSpawn = true
+    if type(saveSelection.CanSpawn) == "function" then
+        local okCan, value = pcall(saveSelection.CanSpawn)
+        canSpawn = okCan and value == true
+    end
+    if not canSpawn then
+        SafeSetStatus("INSTANT_RETURN_BUSY")
+        return false
+    end
+
+    task.spawn(function()
+        for _ = 1, 8 do
+            task.wait(0.1)
+            if token ~= InstantReturn.RetryToken or not SessionActive() or not Toggles.InstantReturn then
+                return
+            end
+            if type(saveSelection.IsOpen) == "function" then
+                local okOpen, isOpen = pcall(saveSelection.IsOpen)
+                if okOpen and isOpen then
+                    SafeSetStatus("INSTANT_RETURN")
+                    return
+                end
+            end
+            local okRetry, retryResult = CallSaveSelectionReturn(saveSelection)
+            if okRetry and retryResult == true then
+                SafeSetStatus("INSTANT_RETURN")
+                return
+            end
+            if not okRetry then
+                warn("[Cos Apex] Instant Return retry error: " .. tostring(retryResult))
+                SafeSetStatus("INSTANT_RETURN_FAILED")
+                return
+            end
+        end
+        SafeSetStatus("INSTANT_RETURN_BUSY")
+    end)
+    return false
+end
+
+local INSTANT_RETURN_ORIGINAL_ONCLICK_FIELD = "__CosApexOriginalOnClick"
+
+local function GetFunctionSource(fn)
+    if type(fn) ~= "function" then
+        return ""
+    end
+    local ok, source = pcall(debug.info, fn, "s")
+    return ok and type(source) == "string" and source or ""
+end
+
+local function IsCosInstantReturnHandler(fn)
+    if type(fn) ~= "function" then
+        return false
+    end
+    local okUps, ups = pcall(getupvalues, fn)
+    -- HUDGui's per-button click closures (including the rebuilt fallback)
+    -- keep HUDGui's button map as upvalue #1.
+    if okUps and type(ups[1]) == "table" and type(rawget(ups[1], "Return")) == "function" then
+        return false
+    end
+    if GetFunctionSource(fn):find("Cos_Apex", 1, true) then
+        return true
+    end
+    -- Detect stale hooks from an earlier Cos copy even if that copy was
+    -- loaded under another chunk name: the handler's upvalue graph reaches
+    -- the copy's InstantReturn state table.
+    if not okUps then
+        return false
+    end
+    for _, value in ipairs(ups) do
+        if type(value) == "function" then
+            local okInner, inner = pcall(getupvalues, value)
+            if okInner then
+                for _, candidate in ipairs(inner) do
+                    if type(candidate) == "table"
+                        and type(rawget(candidate, "Hooks")) == "table"
+                        and rawget(candidate, "BusyUntil") ~= nil
+                        and rawget(candidate, "Button3D") ~= nil then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function TableHasCosInstantReturnHandler(tbl)
+    if type(tbl) ~= "table" then
+        return false
+    end
+    for _, fn in pairs(tbl) do
+        if IsCosInstantReturnHandler(fn) then
+            return true
+        end
+    end
+    return false
+end
+
+local function MakeNativeReturnClick(buttonMap, button, frame)
+    -- Upvalue #1 stays buttonMap: CancelReturnCountdownForRecord reads it to
+    -- reach HUDGui's native Return handler and its NextReturnToMenu state.
+    return function()
+        local handler = rawget(buttonMap, "Return")
+        if type(handler) == "function" then
+            return handler(frame or button)
+        end
+    end
+end
+
+-- HUDGui registers a per-button click closure that calls HUDGui's shared
+-- button handler map (the table holding its native "Return" handler). The
+-- sibling buttons keep that map in the upvalues of their original handlers.
+local function FindNativeHudButtonMap(button)
+    local button3d = GetInstantReturnButton3D()
+    local container = button and button.Parent
+    if not button3d or not container then
+        return nil
+    end
+    for _, sibling in ipairs(container:GetChildren()) do
+        if sibling ~= button and sibling:IsA("GuiButton") then
+            local okWrapper, wrapper = pcall(function()
+                return button3d:_getButtonFromInstance(sibling)
+            end)
+            if okWrapper and type(wrapper) == "table" and type(wrapper.OnClick) == "table" then
+                for _, fn in pairs(wrapper.OnClick) do
+                    if type(fn) == "function" and not IsCosInstantReturnHandler(fn) then
+                        local okUps, ups = pcall(getupvalues, fn)
+                        if okUps then
+                            for _, value in ipairs(ups) do
+                                if type(value) == "table" and type(rawget(value, "Return")) == "function" then
+                                    return value
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function RecoverOriginalOnClickFromStaleHook(onClickTable, button)
+    if type(onClickTable) ~= "table" then
+        return nil
+    end
+    for _, fn in pairs(onClickTable) do
+        if IsCosInstantReturnHandler(fn) then
+            local okUps, ups = pcall(getupvalues, fn)
+            if okUps then
+                for _, value in ipairs(ups) do
+                    if type(value) == "function" then
+                        local okInner, inner = pcall(getupvalues, value)
+                        if okInner then
+                            for _, candidate in ipairs(inner) do
+                                if type(candidate) == "table" and type(rawget(candidate, "Hooks")) == "table" then
+                                    local record = rawget(candidate, "Hooks")[button]
+                                    local original = type(record) == "table" and record.OriginalOnClick or nil
+                                    if type(original) == "table" and not TableHasCosInstantReturnHandler(original) then
+                                        return original
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function GetOriginalInstantReturnOnClick(button, wrapper)
+    -- Keep the native callback table on the Button3D wrapper itself. The
+    -- wrapper lives in Button3D's map and survives script reloads, so a new
+    -- copy never mistakes the previous copy's hook for the game's original.
+    local stored = rawget(wrapper, INSTANT_RETURN_ORIGINAL_ONCLICK_FIELD)
+    if type(stored) == "table" then
+        return stored
+    end
+    local current = wrapper.OnClick
+    if type(current) ~= "table" then
+        current = {}
+    end
+    local original = current
+    if TableHasCosInstantReturnHandler(current) then
+        -- A previous Cos copy was reloaded before its cleanup ran and its hook
+        -- is still installed as OnClick. Rebuild the native HUDGui click
+        -- closure from a sibling button, or unwrap the older record if possible.
+        local buttonMap = FindNativeHudButtonMap(button)
+        if buttonMap then
+            original = { [1] = MakeNativeReturnClick(buttonMap, button) }
+        else
+            original = RecoverOriginalOnClickFromStaleHook(current, button) or current
+        end
+    end
+    rawset(wrapper, INSTANT_RETURN_ORIGINAL_ONCLICK_FIELD, original)
+    return original
+end
+
+local function RestoreInstantReturnHook(record)
+    if not record then
+        return
+    end
+    if record.CombatVisibleConnection then
+        pcall(function()
+            record.CombatVisibleConnection:Disconnect()
+        end)
+        record.CombatVisibleConnection = nil
+    end
+    record.CombatLabel = nil
+    local wrapper = record.Wrapper
+    if wrapper and type(wrapper.OnClick) == "table" then
+        local current = wrapper.OnClick
+        if current == record.HookedOnClick or current[1] == record.Handler then
+            local original = rawget(wrapper, INSTANT_RETURN_ORIGINAL_ONCLICK_FIELD)
+            if type(original) ~= "table" then
+                original = record.OriginalOnClick
+            end
+            pcall(function()
+                wrapper.OnClick = original
+            end)
+        end
+    end
+end
+
+local function RestoreAllInstantReturnHooks()
+    InstantReturn.RetryToken = InstantReturn.RetryToken + 1
+    for _, record in pairs(InstantReturn.Hooks) do
+        RestoreInstantReturnHook(record)
+    end
+    InstantReturn.Hooks = {}
+    InstantReturn.NextSync = 0
+end
+
+local function InstallInstantReturnHook(button, wrapper, handler)
+    local record = InstantReturn.Hooks[button]
+    if record and (record.Wrapper ~= wrapper or record.Button ~= button) then
+        RestoreInstantReturnHook(record)
+        record = nil
+    end
+
+    local original = GetOriginalInstantReturnOnClick(button, wrapper)
+    if not record then
+        record = {
+            Button = button,
+            Wrapper = wrapper,
+            OriginalOnClick = original,
+            HookedOnClick = { handler },
+            Handler = handler
+        }
+        InstantReturn.Hooks[button] = record
+    else
+        record.OriginalOnClick = original
+    end
+
+    -- If the game registers another click callback while our hook table is
+    -- installed it lands in HookedOnClick; move it back to the original table
+    -- so it is not lost or run alongside the instant handler.
+    local hooked = record.HookedOnClick
+    for key, fn in pairs(hooked) do
+        if fn ~= record.Handler then
+            if type(record.OriginalOnClick) == "table" then
+                table.insert(record.OriginalOnClick, fn)
+            end
+            hooked[key] = nil
+        end
+    end
+
+    if wrapper.OnClick ~= record.HookedOnClick then
+        wrapper.OnClick = record.HookedOnClick
+    end
+
+    -- The wrapper sets the raw button inactive and listens on UpperLabel, so
+    -- keep the wrapper and UpperLabel active; HUDGui flips the raw button's
+    -- Active flag during combat, so re-assert it too.
+    wrapper.Active = true
+    local upperLabel = button:FindFirstChild("UpperLabel")
+    if upperLabel then
+        upperLabel.Active = true
+        record.UpperLabel = upperLabel
+
+        -- While Instant Menu is enabled, keep the red combat countdown badge
+        -- hidden on the Return button even though HUDGui keeps updating it.
+        local combatLabel = upperLabel:FindFirstChild("CombatLabel")
+        if record.CombatLabel ~= combatLabel then
+            if record.CombatVisibleConnection then
+                pcall(function()
+                    record.CombatVisibleConnection:Disconnect()
+                end)
+                record.CombatVisibleConnection = nil
+            end
+            record.CombatLabel = combatLabel
+            if combatLabel then
+                record.CombatVisibleConnection = combatLabel:GetPropertyChangedSignal("Visible"):Connect(function()
+                    if combatLabel.Visible and SessionActive() and Toggles.InstantReturn then
+                        combatLabel.Visible = false
+                    end
+                end)
+            end
+        end
+        if combatLabel and combatLabel.Visible then
+            combatLabel.Visible = false
+        end
+    end
+    if button.Active ~= true then
+        button.Active = true
+    end
+    return record
+end
+
+local function SyncInstantReturn()
+    if not SessionActive() or not Toggles.InstantReturn then
+        RestoreAllInstantReturnHooks()
         return
     end
 
-    DropInProgress = true
-    task.spawn(function()
-        local startedAt = os.clock()
-        local duration = DROP_DURATION
-        while SessionActive() and (os.clock() - startedAt) < duration and (ignoreToggle or Toggles.InstantMenu) do
-            local deltaTime = task.wait()
-            local character = GetLocalCharacter()
-            local currentRoot = character and (character.PrimaryPart or character:FindFirstChild("HumanoidRootPart"))
-            if not currentRoot then
-                break
-            end
-            currentRoot.CFrame = currentRoot.CFrame * CFrame.new(0, -(DROP_SPEED * deltaTime), 0)
-        end
-        DropInProgress = false
-    end)
-end
+    local button3d = GetInstantReturnButton3D()
+    if not button3d then
+        return
+    end
 
-local function SyncInstantMenu()
-    if Toggles.InstantMenu then
-        if not InstantConnection then
-            InstantConnection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
-                if gameProcessed or not SessionActive() then
-                    return
+    local now = os.clock()
+    local allowScan = now >= InstantReturn.NextFallbackScan
+    if allowScan then
+        InstantReturn.NextFallbackScan = now + 2
+    end
+    local hudGui, buttons = GetInstantReturnButtons(allowScan)
+    if not hudGui then
+        RestoreAllInstantReturnHooks()
+        return
+    end
+
+    local active = {}
+    for _, button in ipairs(buttons) do
+        active[button] = true
+        local okWrapper, wrapper = pcall(function()
+            return button3d:_getButtonFromInstance(button)
+        end)
+        if okWrapper and type(wrapper) == "table" and type(wrapper.OnClick) == "table" then
+            local record = InstantReturn.Hooks[button]
+            local handler = record and record.Wrapper == wrapper and record.Handler or nil
+            if type(handler) ~= "function" then
+                handler = function()
+                    if not SessionActive() or not Toggles.InstantReturn then
+                        return
+                    end
+                    -- Signal callbacks can run on non-yieldable boundaries
+                    -- (and Return yields on transition tweens), so always run
+                    -- the return in its own thread.
+                    task.spawn(TriggerInstantReturn)
                 end
-                if input.KeyCode == Enum.KeyCode.J then
-                    StartInstantDrop(false)
-                end
-            end)
+            end
+            InstallInstantReturnHook(button, wrapper, handler)
         end
-    elseif InstantConnection then
-        InstantConnection:Disconnect()
-        InstantConnection = nil
+    end
+
+    for button, record in pairs(InstantReturn.Hooks) do
+        if not active[button] then
+            RestoreInstantReturnHook(record)
+            InstantReturn.Hooks[button] = nil
+        end
     end
 end
 
@@ -1761,6 +2293,37 @@ local function EnforceMovementCleanse()
     -- only hides its effects from the client; the folder is refreshed so the
     -- namecall guard always targets the current character's Ailments folder.
     Safety.AilmentsFolder = GetLocalAilmentsFolder()
+
+    -- Also scrub any lingering ailment icons from the HUD frame so cleansed
+    -- debuffs (including movement debuffs) disappear on the frame just like
+    -- the game reads they are already blocked from.
+    if not (Toggles.CleanseMovementDebuffs
+        or Toggles.AntiWingShred
+        or Toggles.AntiBrokenLegs
+        or Toggles.AntiTornLigaments) then
+        return
+    end
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    local hudGui = playerGui and playerGui:FindFirstChild("HUDGui")
+    local bottomFrame = hudGui and hudGui:FindFirstChild("BottomFrame")
+    if not bottomFrame then
+        return
+    end
+    for _, branchName in ipairs({ "Other", "Mobile" }) do
+        local branch = bottomFrame:FindFirstChild(branchName)
+        if branch then
+            for _, frameName in ipairs({ "AilmentsFrame", "AilmentsOverflowFrame" }) do
+                local frame = branch:FindFirstChild(frameName)
+                if frame then
+                    for _, icon in ipairs(frame:GetChildren()) do
+                        if icon:IsA("GuiObject") and icon.Visible and ShouldHideAilment(icon.Name) then
+                            icon.Visible = false
+                        end
+                    end
+                end
+            end
+        end
+    end
 end
 
 local function EnforceOOBWatchdog()
@@ -3850,12 +4413,7 @@ CleanupSession = function()
     ScriptRunning = false
     DisconnectTrackedConnections()
 
-    if InstantConnection then
-        pcall(function()
-            InstantConnection:Disconnect()
-        end)
-        InstantConnection = nil
-    end
+    pcall(RestoreAllInstantReturnHooks)
 
     pcall(RestoreMinimap)
     pcall(ClearESP)
@@ -3872,7 +4430,6 @@ CleanupSession = function()
         FireHideScent(false)
     end)
 
-    DropInProgress = false
     currentFlyPosition = nil
     currentFlyRoot = nil
     flyInputs.W = false
@@ -4044,6 +4601,16 @@ TrackConnection(RunService.Heartbeat:Connect(function()
     UpdateAnimationStatus(false)
     ANIMATION_SWAP.Enforce()
     ANIMATION_SWAP.UpdateStatus(false)
+
+    if Toggles.InstantReturn then
+        if now >= (InstantReturn.NextSync or 0) then
+            InstantReturn.NextSync = now + 0.25
+            SyncInstantReturn()
+        end
+    elseif next(InstantReturn.Hooks) ~= nil then
+        RestoreAllInstantReturnHooks()
+    end
+
     UpdateStatusCards(false)
 end))
 
@@ -4157,7 +4724,7 @@ local function BuildUI()
     BuildTab("MAIN", "DASHBOARD & SYSTEM INFO", function(tab)
         tab:CreateReadMeCard(
             "WELCOME // CREATURES OF SONARIA",
-            "Apex migration of Drk_Duck's original Cos menu. Press [J] while INSTANT_MENU is enabled to drop below the map, or use the DROP NOW button. ESP colors, distances, and survival pulses are configurable.",
+            "Apex migration of Drk_Duck's original Cos menu. Enable INSTANT_MENU to return instantly with the game's Return to Menu button or the optional keybind (default J), bypassing combat and hiding its countdown. ESP colors, distances, and survival pulses are configurable.",
             104
         )
         tab:CreateSectionLabel("SESSION INFO")
@@ -4183,21 +4750,39 @@ local function BuildUI()
     BuildTab("MOVEMENT", "TELEPORT, SPEEDS & FLIGHT", function(tab)
         tab:CreateSectionLabel("INSTANT MENU")
         tab:CreateToggle(
-            "INSTANT_MENU [J]",
-            "While enabled, press J to drop straight down at high speed. Useful for reaching the menu area below the map.",
-            Toggles.InstantMenu,
+            "INSTANT_MENU",
+            "Instantly menu by pressing menu button or selected keybind bypassing combat",
+            Toggles.InstantReturn,
             function(state)
-                Toggles.InstantMenu = state
-                SyncInstantMenu()
+                Toggles.InstantReturn = state
                 SaveScriptConfig()
+                SyncInstantReturn()
+                SafeSetStatus(state and "INSTANT_RETURN_ON" or "INSTANT_RETURN_OFF")
             end
         )
-        tab:CreateButton(
-            "DROP_NOW [J]",
-            "Run the downward CFrame drop once, even if the toggle is off.",
-            function()
-                StartInstantDrop(true)
-            end
+        tab:CreateKeybindButton(
+            "RETURN TO MENU KEYBIND",
+            "Optional hotkey that triggers Instant Menu while INSTANT_MENU is enabled. Default J; clear it with X to leave the row unbound, or use the RETURN button directly.",
+            {
+                Key = KeybindToEnum(Keybinds.InstantReturn),
+                Required = false,
+                ActionText = "RETURN",
+                OnActivated = function()
+                    if not SessionActive() then
+                        return
+                    end
+                    if not Toggles.InstantReturn then
+                        SafeSetStatus("INSTANT_RETURN_OFF")
+                        return
+                    end
+                    SyncInstantReturn()
+                    task.spawn(TriggerInstantReturn)
+                end,
+                OnKeyChanged = function(key)
+                    Keybinds.InstantReturn = KeyToName(key)
+                    SaveScriptConfig()
+                end
+            }
         )
 
         tab:CreateSectionLabel("ATTRIBUTE SPEEDS")
@@ -5370,7 +5955,7 @@ end
 
 -- // Bootstrap
 BuildUI()
-SyncInstantMenu()
+SyncInstantReturn()
 
 if Toggles.MinimapESP then
     ApplyMinimapNow()
