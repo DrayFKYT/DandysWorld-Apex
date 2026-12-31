@@ -11,7 +11,8 @@
       * Outline ESP for workspace.Characters
       * Minimap ESP (force every other player to Everyone)
       * Always Wall Climber
-      * Infinite stamina / oxygen / moisture
+      * Infinite stamina / oxygen / moisture (original values restored on toggle off)
+      * Always Sheltered / Always Lay / Always Sit physical state toggles
       * Hide Scent
       * Always Aggro / Always Cower
       * Walk-Swim / Sprint / Fly speed attributes
@@ -234,6 +235,10 @@ local Toggles = {
     InfiniteStamina = false,
     InfiniteOxygen = false,
     InfiniteMoisture = false,
+    AlwaysSheltered = false,
+    AlwaysLay = false,
+    AlwaysSit = false,
+    InstantCharge = false,
     AlwaysClimber = false,
     HideScent = false,
     AlwaysAggro = false,
@@ -621,11 +626,13 @@ end
 
 local function RestoreMinimap()
     for player, original in pairs(MinimapOriginal) do
-        local visibility = GetMinimapVisibility(player)
-        if visibility then
-            pcall(function()
-                visibility.Value = original
-            end)
+        if player ~= LocalPlayer then
+            local visibility = GetMinimapVisibility(player)
+            if visibility then
+                pcall(function()
+                    visibility.Value = original
+                end)
+            end
         end
     end
     MinimapOriginal = {}
@@ -719,84 +726,1411 @@ local function SetClimberState(enabled)
 end
 
 local function SetAttributeOnChange(data, name, value)
+    if not data then
+        return
+    end
     local ok, current = pcall(function()
         return data:GetAttribute(name)
     end)
     if not ok or current ~= value then
-        data:SetAttribute(name, value)
+        pcall(function()
+            data:SetAttribute(name, value)
+        end)
     end
 end
 
--- Writes the speed the current creature had before the toggle was enabled.
--- Baselines are captured per character Data instance so a new creature's own
--- values are used instead of a shared hardcoded default.
-local SpeedBaselines = setmetatable({}, { __mode = "k" })
+-- Stat and survival helpers are scoped in one block and exposed through a
+-- single table so the top-level chunk stays below Luau's 200-local limit.
+local Survival = {}
 
-local function CaptureSpeedAttribute(data, attributeName)
-    if not data then
-        return
+do
+    -- // Game-call identity helper -----------------------------------------
+    -- Game modules can lazily require other modules. Executor threads may run
+    -- at an elevated (RobloxScript) identity where those requires fail, so
+    -- drop to regular script identity only while the game's own code runs,
+    -- then restore.
+    local function WithRegularIdentity(fn, ...)
+        local getIdentity = getidentity or getthreadidentity
+        local setIdentity = setidentity or setthreadidentity
+        local restoreIdentity = nil
+        if type(getIdentity) == "function" and type(setIdentity) == "function" then
+            local okId, current = pcall(getIdentity)
+            if okId and type(current) == "number" and current > 2 and pcall(setIdentity, 2) then
+                restoreIdentity = current
+            end
+        end
+        local ok, a, b = pcall(fn, ...)
+        if restoreIdentity then
+            pcall(setIdentity, restoreIdentity)
+        end
+        return ok, a, b
     end
-    local baseline = SpeedBaselines[data]
-    if not baseline then
-        baseline = { Captured = {} }
-        SpeedBaselines[data] = baseline
+
+    local function CallGameMethod(object, methodName, ...)
+        if object == nil then
+            return false
+        end
+        local okGet, method = pcall(function()
+            return object[methodName]
+        end)
+        if not okGet or type(method) ~= "function" then
+            return false
+        end
+        return WithRegularIdentity(method, object, ...)
     end
-    if baseline.Captured[attributeName] then
+
+    -- // Game stat trackers -------------------------------------------------
+    local StatTrackerModules = {}
+
+    local function GetStatTrackerModule(moduleName)
+        local cached = StatTrackerModules[moduleName]
+        if cached ~= nil then
+            return cached or nil
+        end
+        local folder = ReplicatedStorage:FindFirstChild("_replicationFolder")
+        local module = folder and folder:FindFirstChild(moduleName)
+        if not module then
+            return nil
+        end
+        local ok, result = WithRegularIdentity(require, module)
+        if ok and type(result) == "table" then
+            StatTrackerModules[moduleName] = result
+            return result
+        end
+        return nil
+    end
+
+    local function GetStatTracker(moduleName, character)
+        character = character or GetLocalCharacter()
+        if not character then
+            return nil
+        end
+        local module = GetStatTrackerModule(moduleName)
+        if not module then
+            return nil
+        end
+        local okGet, getTracker = pcall(function()
+            return module.GetTracker
+        end)
+        if not okGet or type(getTracker) ~= "function" then
+            return nil
+        end
+        local ok, tracker = WithRegularIdentity(getTracker, character)
+        if ok and type(tracker) == "table" then
+            return tracker
+        end
+        return nil
+    end
+
+    local function GetCharacterDataForClass(co)
+        if not co then
+            return nil
+        end
+        local okData, charData = pcall(function()
+            return co.CharacterData
+        end)
+        if okData and charData then
+            local okRaw, raw = pcall(function()
+                return charData.Data
+            end)
+            if okRaw and raw then
+                return raw
+            end
+        end
+        local okModel, model = pcall(function()
+            return co.Model
+        end)
+        if okModel and model then
+            local okFind, data = pcall(function()
+                return model:FindFirstChild("Data")
+            end)
+            if okFind and data then
+                return data
+            end
+        end
+        return nil
+    end
+
+    -- Always Lay swaps the stamina tracker's CharacterClass for a proxy whose
+    -- Laying field reads true (the game's own stamina formula checks it). Map
+    -- each proxy back to its real CharacterClass so shelter/rest/lay passes
+    -- always key their state and method calls on the real object.
+    local LayProxyOwners = setmetatable({}, { __mode = "k" })
+
+    local function ResolveCharacterClass(tracker)
+        if not tracker then
+            return nil
+        end
+        local ok, cls = pcall(function()
+            return tracker.CharacterClass
+        end)
+        if not ok or cls == nil then
+            return nil
+        end
+        return LayProxyOwners[cls] or cls
+    end
+
+    -- Oxygen and Moisture live in the character's real tracker pools.
+    -- CharacterController keeps calling those trackers every step, so they
+    -- must stay alive: Infinite mode raises the attribute max and fills the
+    -- pool, and turning it off restores the captured attribute and pool value.
+    local StatTrackerInfos = {
+        Oxygen = {
+            Module = "OxygenTracker",
+            Field = "OxygenTracker",
+            GetMax = "GetMaxOxygen",
+            Value = "Oxygen",
+            Max = "MaxOxygen"
+        },
+        Moisture = {
+            Module = "MoistureTracker",
+            Field = "MoistureTracker",
+            GetMax = "GetMaxMoisture",
+            Value = "Moisture",
+            Max = "MaxMoisture"
+        }
+    }
+
+    local function IsTrackerAlive(tracker)
+        if type(tracker) ~= "table" then
+            return false
+        end
+        local ok, destroyed = pcall(function()
+            return tracker.Destroyed
+        end)
+        return not (ok and destroyed == true)
+    end
+
+    local function GetStatTrackerFor(attributeName, character)
+        local info = StatTrackerInfos[attributeName]
+        if not info then
+            return nil
+        end
+        character = character or GetLocalCharacter()
+        local co = ResolveCharacterClass(GetStatTracker("StaminaTracker", character))
+        if co then
+            local ok, tracker = pcall(function()
+                return co[info.Field]
+            end)
+            if ok and IsTrackerAlive(tracker) then
+                return tracker
+            end
+        end
+        local tracker = GetStatTracker(info.Module, character)
+        if IsTrackerAlive(tracker) then
+            return tracker
+        end
+        return nil
+    end
+
+    local function GetTrackerNumber(tracker, field)
+        local ok, value = pcall(function()
+            return tracker[field]
+        end)
+        if ok and type(value) == "number" then
+            return value
+        end
+        return nil
+    end
+
+    local function FillStatTracker(attributeName, omitIfFull)
+        local info = StatTrackerInfos[attributeName]
+        if not info then
+            return
+        end
+        local tracker = GetStatTrackerFor(attributeName)
+        if not tracker then
+            return
+        end
+        local okDis, disabled = pcall(function()
+            return tracker._disabled
+        end)
+        if okDis and disabled == true then
+            return
+        end
+        CallGameMethod(tracker, info.GetMax)
+        if omitIfFull then
+            local current = GetTrackerNumber(tracker, info.Value)
+            local maxValue = GetTrackerNumber(tracker, info.Max)
+            if current ~= nil and maxValue ~= nil and current >= maxValue then
+                return
+            end
+        end
+        -- Reset clamps the current pool value to the freshly read maximum and
+        -- fires the game's normal change signal without draining anything.
+        CallGameMethod(tracker, "Reset")
+    end
+
+    local function SyncStatTracker(attributeName, baselineValue, data, poolBaseline)
+        data = data or GetLocalCharacterData()
+        local currentData = GetLocalCharacterData()
+        if data and currentData and data ~= currentData then
+            return
+        end
+        local info = StatTrackerInfos[attributeName]
+        if not info then
+            return
+        end
+        local tracker = GetStatTrackerFor(attributeName)
+        if not tracker then
+            return
+        end
+        local okDis, disabled = pcall(function()
+            return tracker._disabled
+        end)
+        local wasDisabled = okDis and disabled == true
+        if baselineValue == nil then
+            -- Absent stat: park the pool disabled, matching a creature that
+            -- never had this stat, and drop the forced huge pool value.
+            if not wasDisabled then
+                pcall(function()
+                    tracker._disabled = true
+                end)
+            end
+            local restoredCurrent = poolBaseline and tonumber(poolBaseline.Current) or nil
+            local restoredMax = poolBaseline and tonumber(poolBaseline.Max) or nil
+            pcall(function()
+                tracker[info.Value] = restoredCurrent or 0
+                tracker[info.Max] = restoredMax or 0
+            end)
+            return
+        end
+        if wasDisabled then
+            return
+        end
+        CallGameMethod(tracker, info.GetMax)
+        local restoredCurrent = poolBaseline and tonumber(poolBaseline.Current) or nil
+        if restoredCurrent ~= nil then
+            CallGameMethod(tracker, "_clamp", restoredCurrent)
+        else
+            CallGameMethod(tracker, "Reset")
+        end
+    end
+
+    local function StatModuleForAttribute(attributeName)
+        local info = StatTrackerInfos[attributeName]
+        return info and info.Module or nil
+    end
+
+    -- // Speed attributes ---------------------------------------------------
+    -- Writes the speed the current creature had before the toggle was enabled.
+    -- Baselines are captured per character Data instance so a new creature's
+    -- own values are used instead of a shared hardcoded default.
+    local SpeedBaselines = setmetatable({}, { __mode = "k" })
+
+    local function CaptureSpeedAttribute(data, attributeName)
+        if not data then
+            return
+        end
+        local baseline = SpeedBaselines[data]
+        if not baseline then
+            baseline = { Captured = {} }
+            SpeedBaselines[data] = baseline
+        end
+        if baseline.Captured[attributeName] then
+            return baseline[attributeName]
+        end
+        local ok, current = pcall(function()
+            return data:GetAttribute(attributeName)
+        end)
+        baseline.Captured[attributeName] = true
+        baseline[attributeName] = ok and current or nil
         return baseline[attributeName]
     end
-    local ok, current = pcall(function()
-        return data:GetAttribute(attributeName)
-    end)
-    baseline.Captured[attributeName] = true
-    baseline[attributeName] = ok and current or nil
-    return baseline[attributeName]
-end
 
-local function RestoreSpeedAttribute(attributeName)
-    local data = GetLocalCharacterData()
-    if not data then
-        return
-    end
-    local baseline = SpeedBaselines[data]
-    if not baseline or not baseline.Captured[attributeName] then
-        return
-    end
-    local value = baseline[attributeName]
-    if value ~= nil then
+    local function RestoreSpeedAttribute(attributeName, data)
+        data = data or GetLocalCharacterData()
+        if not data then
+            return
+        end
+        local baseline = SpeedBaselines[data]
+        if not baseline or not baseline.Captured[attributeName] then
+            return
+        end
+        local value = baseline[attributeName]
+        baseline.Captured[attributeName] = nil
+        baseline[attributeName] = nil
+        -- A nil baseline means the creature never had this attribute; remove
+        -- the override instead of leaving the forced value or writing 0.
         SetAttributeOnChange(data, attributeName, value)
     end
+
+    -- // Forced stats -------------------------------------------------------
+    -- Forced stats keep the creature's own value so turning a toggle off
+    -- restores what the game had before the override. A nil baseline means
+    -- the attribute did not exist, so restoring removes it rather than
+    -- writing 0.
+    local ForcedStatBaselines = setmetatable({}, { __mode = "k" })
+
+    local function CaptureForcedStatBaseline(data, attributeName)
+        if not data then
+            return nil
+        end
+        local baseline = ForcedStatBaselines[data]
+        if not baseline then
+            baseline = { Captured = {} }
+            ForcedStatBaselines[data] = baseline
+        end
+        if not baseline.Captured[attributeName] then
+            local ok, current = pcall(function()
+                return data:GetAttribute(attributeName)
+            end)
+            baseline.Captured[attributeName] = true
+            if ok then
+                baseline[attributeName] = current
+            else
+                baseline[attributeName] = nil
+            end
+            local info = StatTrackerInfos[attributeName]
+            if info and data == GetLocalCharacterData() then
+                local tracker = GetStatTrackerFor(attributeName)
+                if tracker then
+                    if not baseline.Pool then
+                        baseline.Pool = {}
+                    end
+                    baseline.Pool[attributeName] = {
+                        Current = GetTrackerNumber(tracker, info.Value),
+                        Max = GetTrackerNumber(tracker, info.Max)
+                    }
+                end
+            end
+        end
+        return baseline[attributeName]
+    end
+
+    local function RestoreForcedStat(data, attributeName)
+        data = data or GetLocalCharacterData()
+        if not data then
+            return
+        end
+        local baseline = ForcedStatBaselines[data]
+        if not baseline or not baseline.Captured[attributeName] then
+            return
+        end
+        local value = baseline[attributeName]
+        local poolBaseline = baseline.Pool and baseline.Pool[attributeName] or nil
+        baseline.Captured[attributeName] = nil
+        baseline[attributeName] = nil
+        if baseline.Pool then
+            baseline.Pool[attributeName] = nil
+        end
+        SetAttributeOnChange(data, attributeName, value)
+        if StatTrackerInfos[attributeName] then
+            SyncStatTracker(attributeName, value, data, poolBaseline)
+        end
+    end
+
+    local function RestoreForcedStatAttribute(attributeName)
+        RestoreForcedStat(GetLocalCharacterData(), attributeName)
+    end
+
+    local function RestoreAllForcedAttributes()
+        for data, baseline in pairs(ForcedStatBaselines) do
+            if type(baseline) == "table" and baseline.Captured then
+                for attributeName, captured in pairs(baseline.Captured) do
+                    if captured then
+                        local value = baseline[attributeName]
+                        local poolBaseline = baseline.Pool and baseline.Pool[attributeName] or nil
+                        baseline.Captured[attributeName] = nil
+                        baseline[attributeName] = nil
+                        if baseline.Pool then
+                            baseline.Pool[attributeName] = nil
+                        end
+                        SetAttributeOnChange(data, attributeName, value)
+                        if StatTrackerInfos[attributeName] then
+                            SyncStatTracker(attributeName, value, data, poolBaseline)
+                        end
+                    end
+                end
+            end
+        end
+        for data, baseline in pairs(SpeedBaselines) do
+            if type(baseline) == "table" and baseline.Captured then
+                for attributeName, captured in pairs(baseline.Captured) do
+                    if captured then
+                        local value = baseline[attributeName]
+                        baseline.Captured[attributeName] = nil
+                        baseline[attributeName] = nil
+                        SetAttributeOnChange(data, attributeName, value)
+                    end
+                end
+            end
+        end
+    end
+
+    local LEGACY_STAT_THRESHOLD = 1e11
+    -- Tracks data instances whose legacy values were already cleaned by this
+    -- script instance. Without it, an enabled infinite toggle would write its
+    -- huge value right back after cleanup and the two would fight every frame.
+    local LegacyCleanedData = setmetatable({}, { __mode = "k" })
+
+    -- Remove huge stat attributes left behind by older script versions and put
+    -- the species' real cached values back. Runs every heartbeat regardless of
+    -- which toggles are enabled, before any baseline is captured.
+    local function CleanupLegacyAttributes(data, character)
+        data = data or GetLocalCharacterData()
+        if not data or LegacyCleanedData[data] then
+            return false
+        end
+        local function ReadHugeAttribute(name)
+            local ok, value = pcall(function()
+                return data:GetAttribute(name)
+            end)
+            return ok and type(value) == "number" and value >= LEGACY_STAT_THRESHOLD
+        end
+        local hugeSt = ReadHugeAttribute("st")
+        local hugeSr = ReadHugeAttribute("sr")
+        local hugeOxygen = ReadHugeAttribute("Oxygen")
+        local hugeMoisture = ReadHugeAttribute("Moisture")
+        -- A huge value written by an enabled infinite toggle is intentional
+        -- once its natural baseline has been captured. Never treat that as a
+        -- legacy leftover, even if the cleanup flag was already cleared.
+        local existingBaseline = ForcedStatBaselines[data]
+        local function ToggleOwnsHuge(attributeName, toggleEnabled)
+            if not toggleEnabled then
+                return false
+            end
+            if not (existingBaseline and existingBaseline.Captured and existingBaseline.Captured[attributeName]) then
+                return false
+            end
+            local capturedValue = existingBaseline[attributeName]
+            if type(capturedValue) == "number" and capturedValue >= LEGACY_STAT_THRESHOLD then
+                return false
+            end
+            local pool = existingBaseline.Pool and existingBaseline.Pool[attributeName] or nil
+            if type(pool) == "table" then
+                if (type(pool.Current) == "number" and pool.Current >= LEGACY_STAT_THRESHOLD)
+                    or (type(pool.Max) == "number" and pool.Max >= LEGACY_STAT_THRESHOLD) then
+                    return false
+                end
+            end
+            return true
+        end
+        if hugeOxygen and ToggleOwnsHuge("Oxygen", Toggles.InfiniteOxygen) then
+            hugeOxygen = false
+        end
+        if hugeMoisture and ToggleOwnsHuge("Moisture", Toggles.InfiniteMoisture) then
+            hugeMoisture = false
+        end
+        if not (hugeSt or hugeSr or hugeOxygen or hugeMoisture) then
+            return false
+        end
+        local tracker = GetStatTracker("StaminaTracker", character)
+        local co = ResolveCharacterClass(tracker)
+        local charData = nil
+        if tracker then
+            local okData, trackerData = pcall(function()
+                return tracker.Data
+            end)
+            if okData and trackerData then
+                charData = trackerData
+            end
+        end
+        if not charData and co then
+            local okData, classData = pcall(function()
+                return co.CharacterData
+            end)
+            if okData and classData then
+                charData = classData
+            end
+        end
+        local cached = nil
+        if charData then
+            local okSpecies, species = pcall(function()
+                return charData.Species
+            end)
+            local okMorph, morph = pcall(function()
+                return charData.Morph
+            end)
+            local okFn, getAllCached = pcall(function()
+                return charData.GetAllCachedData
+            end)
+            if okFn and type(getAllCached) == "function" then
+                local okAll, result = WithRegularIdentity(
+                    getAllCached,
+                    charData,
+                    okSpecies and species or nil,
+                    okMorph and morph or nil
+                )
+                if okAll and type(result) == "table" then
+                    cached = result
+                end
+            end
+        end
+        if not cached then
+            return false
+        end
+        local function NaturalValue(value)
+            if type(value) == "number" and value < LEGACY_STAT_THRESHOLD then
+                return value
+            end
+            return nil
+        end
+        if hugeSt then
+            local natural = NaturalValue(cached.Stamina)
+            if natural ~= nil then
+                SetAttributeOnChange(data, "st", natural)
+            end
+        end
+        if hugeSr then
+            local natural = NaturalValue(cached.StaminaRegen)
+            if natural ~= nil then
+                SetAttributeOnChange(data, "sr", natural)
+            end
+        end
+        local naturalOxygen = nil
+        local naturalMoisture = nil
+        if hugeOxygen then
+            -- An absent cached value means the species never had this stat, so
+            -- the legacy attribute is removed instead of being set to 0.
+            naturalOxygen = NaturalValue(cached.Oxygen)
+            SetAttributeOnChange(data, "Oxygen", naturalOxygen)
+        end
+        if hugeMoisture then
+            naturalMoisture = NaturalValue(cached.Moisture)
+            SetAttributeOnChange(data, "Moisture", naturalMoisture)
+        end
+        -- Clamp the live stamina pool to the restored maximum.
+        if tracker then
+            CallGameMethod(tracker, "Increment", 0)
+        end
+        local function ClampStatPool(attributeName)
+            local info = StatTrackerInfos[attributeName]
+            if not info then
+                return
+            end
+            local t = GetStatTrackerFor(attributeName, character)
+            if not t then
+                return
+            end
+            local okDis, disabled = pcall(function()
+                return t._disabled
+            end)
+            if okDis and disabled == true then
+                return
+            end
+            -- GetMax recomputes from the cleaned attribute; Reset then clamps
+            -- the live pool down to that maximum and fires the change signal.
+            CallGameMethod(t, info.GetMax)
+            CallGameMethod(t, "Reset")
+        end
+        if naturalOxygen ~= nil then
+            ClampStatPool("Oxygen")
+        end
+        if naturalMoisture ~= nil then
+            ClampStatPool("Moisture")
+        end
+        -- A baseline may already have captured the huge value before this
+        -- cleanup existed (for example after re-executing the script in the
+        -- same session). Replace it with the cleaned attribute value and drop
+        -- the stale huge pool snapshot so restoring recomputes the real max.
+        local baseline = ForcedStatBaselines[data]
+        if baseline and baseline.Captured then
+            for _, attributeName in ipairs({"Oxygen", "Moisture"}) do
+                if baseline.Captured[attributeName] then
+                    local capturedValue = baseline[attributeName]
+                    local pool = baseline.Pool and baseline.Pool[attributeName] or nil
+                    local hugeBaseline = type(capturedValue) == "number" and capturedValue >= LEGACY_STAT_THRESHOLD
+                    local hugePool = false
+                    if type(pool) == "table" then
+                        hugePool = (type(pool.Current) == "number" and pool.Current >= LEGACY_STAT_THRESHOLD)
+                            or (type(pool.Max) == "number" and pool.Max >= LEGACY_STAT_THRESHOLD)
+                    end
+                    if hugeBaseline or hugePool then
+                        local okNow, nowValue = pcall(function()
+                            return data:GetAttribute(attributeName)
+                        end)
+                        baseline[attributeName] = okNow and nowValue or nil
+                        if baseline.Pool then
+                            baseline.Pool[attributeName] = nil
+                        end
+                    end
+                end
+            end
+        end
+        LegacyCleanedData[data] = true
+        return true
+    end
+
+    local function EnforceAttributes(data)
+        data = data or GetLocalCharacterData()
+        if not data then
+            return
+        end
+        CleanupLegacyAttributes(data)
+        local isCurrentData = data == GetLocalCharacterData()
+
+        if Toggles.InfiniteOxygen then
+            CaptureForcedStatBaseline(data, "Oxygen")
+            SetAttributeOnChange(data, "Oxygen", 999999999999)
+            if isCurrentData then
+                FillStatTracker("Oxygen", true)
+            end
+        else
+            RestoreForcedStat(data, "Oxygen")
+        end
+        if Toggles.InfiniteMoisture then
+            CaptureForcedStatBaseline(data, "Moisture")
+            SetAttributeOnChange(data, "Moisture", 999999999999)
+            if isCurrentData then
+                FillStatTracker("Moisture", true)
+            end
+        else
+            RestoreForcedStat(data, "Moisture")
+        end
+        if Toggles.WalkSpeed then
+            CaptureSpeedAttribute(data, "s")
+            SetAttributeOnChange(data, "s", Speeds.Walk)
+        else
+            RestoreSpeedAttribute("s", data)
+        end
+        if Toggles.SprintSpeed then
+            CaptureSpeedAttribute(data, "ss")
+            SetAttributeOnChange(data, "ss", Speeds.Sprint)
+        else
+            RestoreSpeedAttribute("ss", data)
+        end
+        if Toggles.FlySpeed then
+            CaptureSpeedAttribute(data, "fs")
+            SetAttributeOnChange(data, "fs", Speeds.Fly)
+        else
+            RestoreSpeedAttribute("fs", data)
+        end
+    end
+
+    -- // Infinite stamina ---------------------------------------------------
+    -- Keep the tracker's current stamina at its dynamic maximum so the HUD
+    -- signal fires and the game's own drain/regen logic stays intact. st (max
+    -- stamina base) and sr (regen rate) are never modified.
+    local function EnforceInfiniteStamina(character)
+        if not Toggles.InfiniteStamina then
+            return
+        end
+        local tracker = GetStatTracker("StaminaTracker", character)
+        if not tracker then
+            return
+        end
+        -- Do not skip when Enabled is false: the game disables the tracker
+        -- while sprinting, and stamina still needs to stay full then.
+        local okMax, maxStamina = CallGameMethod(tracker, "GetMaxStamina")
+        if not okMax or type(maxStamina) ~= "number" then
+            return
+        end
+        local okCurrent, current = pcall(function()
+            return tracker.Stamina
+        end)
+        if not okCurrent or type(current) ~= "number" then
+            okCurrent, current = CallGameMethod(tracker, "GetStamina")
+        end
+        if not okCurrent or type(current) ~= "number" then
+            return
+        end
+        if current < maxStamina - 0.001 then
+            CallGameMethod(tracker, "Increment", maxStamina - current)
+        elseif current > maxStamina + 0.001 then
+            -- The maximum drifts down with age/stats; clamp back to full.
+            CallGameMethod(tracker, "Increment", 0)
+        end
+    end
+
+    -- // Always sheltered ---------------------------------------------------
+    -- Shadow IsSheltered so the game's own UpdateShelter pass computes
+    -- sheltered state as true, keep the local attribute true, and tell the
+    -- server through the real Sheltered remote. Turning it off restores the
+    -- original raw method value and syncs the natural shelter state.
+    local ShelterStates = setmetatable({}, { __mode = "k" })
+    local SHELTER_PULSE_INTERVAL = 0.5
+
+    local function GetShelterState(co)
+        local state = ShelterStates[co]
+        if not state then
+            state = {
+                Shadowed = false,
+                OriginalHadRaw = false,
+                OriginalRaw = nil,
+                Shadow = nil,
+                NextFire = 0,
+                NextUpdate = 0
+            }
+            ShelterStates[co] = state
+        end
+        return state
+    end
+
+    local function ApplyShelterShadow(co, state)
+        if state.Shadowed then
+            return true
+        end
+        local okRaw, raw = pcall(rawget, co, "IsSheltered")
+        state.OriginalHadRaw = okRaw and raw ~= nil
+        state.OriginalRaw = okRaw and raw or nil
+        state.Shadow = function()
+            -- Match the original method's side effect (it always updates the
+            -- sheltered state before returning) while forcing the result true.
+            -- This also refreshes the game's _lastShelteredUpdate timer so its
+            -- 20-second idle refresh cannot clear shelter back to nil.
+            CallGameMethod(co, "UpdateShelter", true)
+            return true
+        end
+        local ok = pcall(function()
+            co.IsSheltered = state.Shadow
+        end)
+        if not ok then
+            state.Shadow = nil
+            state.OriginalRaw = nil
+            state.OriginalHadRaw = false
+            return false
+        end
+        state.Shadowed = true
+        return true
+    end
+
+    local function RemoveShelterShadow(co, state)
+        if not state.Shadowed then
+            return
+        end
+        state.Shadowed = false
+        local okRaw, current = pcall(rawget, co, "IsSheltered")
+        if okRaw and current == state.Shadow then
+            if state.OriginalHadRaw then
+                pcall(function()
+                    co.IsSheltered = state.OriginalRaw
+                end)
+            else
+                pcall(function()
+                    co.IsSheltered = nil
+                end)
+            end
+        end
+        state.Shadow = nil
+        state.OriginalRaw = nil
+        state.OriginalHadRaw = false
+    end
+
+    local function RestoreShelterFor(co, state)
+        if not co then
+            return
+        end
+        if state then
+            RemoveShelterShadow(co, state)
+        end
+        local data = GetCharacterDataForClass(co)
+        -- The game's own IsSheltered recomputes the natural shelter state and
+        -- calls UpdateShelter, which updates the attribute and remote.
+        local okNatural, naturalValue = CallGameMethod(co, "IsSheltered")
+        local natural = okNatural and naturalValue == true
+        pcall(function()
+            co.Sheltered = natural
+        end)
+        if data then
+            SetAttributeOnChange(data, "Sheltered", natural)
+        end
+        FireRemote("Sheltered", natural)
+    end
+
+    local function RestoreAllShelterShadows()
+        local currentData = GetLocalCharacterData()
+        local entries = {}
+        for co, state in pairs(ShelterStates) do
+            entries[#entries + 1] = { Co = co, State = state }
+        end
+        for _, entry in ipairs(entries) do
+            local data = GetCharacterDataForClass(entry.Co)
+            if currentData and data == currentData then
+                RestoreShelterFor(entry.Co, entry.State)
+            else
+                -- Old or destroyed character class: only remove the shadow.
+                RemoveShelterShadow(entry.Co, entry.State)
+            end
+            ShelterStates[entry.Co] = nil
+        end
+    end
+
+    local function EnforceAlwaysSheltered(character, data)
+        if not Toggles.AlwaysSheltered then
+            if next(ShelterStates) ~= nil then
+                RestoreAllShelterShadows()
+            end
+            return
+        end
+        local tracker = GetStatTracker("StaminaTracker", character)
+        local co = ResolveCharacterClass(tracker)
+        if not co then
+            return
+        end
+        data = data or GetCharacterDataForClass(co) or GetLocalCharacterData()
+        local now = os.clock()
+        local state = ShelterStates[co]
+        local justEnabled = false
+        if not state then
+            state = GetShelterState(co)
+            justEnabled = true
+        end
+        if not state.Shadowed then
+            if not ApplyShelterShadow(co, state) then
+                if justEnabled then
+                    ShelterStates[co] = nil
+                end
+                return
+            end
+            state.NextUpdate = 0
+            state.NextFire = 0
+            justEnabled = true
+        end
+        if justEnabled then
+            CallGameMethod(co, "UpdateShelter", true)
+            state.NextUpdate = now + 1.0
+        end
+        local attr = nil
+        if data then
+            local okAttr, value = pcall(function()
+                return data:GetAttribute("Sheltered")
+            end)
+            attr = okAttr and value or nil
+        end
+        local okSheltered, shelteredField = pcall(function()
+            return co.Sheltered
+        end)
+        local needsSync = attr ~= true or (okSheltered and shelteredField ~= true)
+        if needsSync and now >= (state.NextUpdate or 0) then
+            CallGameMethod(co, "UpdateShelter", true)
+            state.NextUpdate = now + 0.5
+        end
+        if okSheltered and shelteredField ~= true then
+            pcall(function()
+                co.Sheltered = true
+            end)
+        end
+        if data then
+            SetAttributeOnChange(data, "Sheltered", true)
+        end
+        if needsSync or now >= (state.NextFire or 0) then
+            FireRemote("Sheltered", true)
+            state.NextFire = now + SHELTER_PULSE_INTERVAL
+        end
+    end
+
+    -- // Always sit -----------------------------------------------------------
+    -- Drive the game's own CharacterClass Sit action while grounded and still.
+    -- Always Lay is effect-only and takes priority, so Always Sit is skipped
+    -- and released whenever Always Lay is enabled.
+    local RestStates = setmetatable({}, { __mode = "k" })
+    local REST_RETRY_INTERVAL = 0.5
+    local REST_SWITCH_INTERVAL = 1.0
+
+    local function CanRestPose(co)
+        if not co then
+            return false
+        end
+        local okG, grounded = pcall(function()
+            return co.IsGrounded
+        end)
+        if not okG or grounded ~= true then
+            return false
+        end
+        local okM, moving = pcall(function()
+            return co.IsActuallyMoving
+        end)
+        if okM and moving == true then
+            return false
+        end
+        local okMove, isMoving = pcall(function()
+            return co.IsMoving
+        end)
+        if okMove and isMoving == true then
+            return false
+        end
+        local okF, flying = pcall(function()
+            return co.Flying
+        end)
+        if okF and flying == true then
+            return false
+        end
+        local okFly, fly = pcall(function()
+            return co.Fly
+        end)
+        if okFly and fly == true then
+            return false
+        end
+        return true
+    end
+
+    local function ReleaseRestPoseFor(co, state)
+        if not co then
+            return
+        end
+        local okS, sitting = pcall(function()
+            return co.Sitting
+        end)
+        if okS and sitting == true then
+            CallGameMethod(co, "Sit")
+        end
+        if state then
+            state.Enforcing = false
+            state.NextAttempt = os.clock() + REST_SWITCH_INTERVAL
+        end
+    end
+
+    local function RestoreAllRestPoses()
+        local entries = {}
+        for co, state in pairs(RestStates) do
+            entries[#entries + 1] = { Co = co, State = state }
+        end
+        for _, entry in ipairs(entries) do
+            ReleaseRestPoseFor(entry.Co, entry.State)
+            RestStates[entry.Co] = nil
+        end
+    end
+
+    local function EnforceRestPose(character)
+        local target = nil
+        if Toggles.AlwaysSit and not Toggles.AlwaysLay then
+            target = "Sit"
+        end
+        if not target then
+            if next(RestStates) ~= nil then
+                RestoreAllRestPoses()
+            end
+            return
+        end
+        local tracker = GetStatTracker("StaminaTracker", character)
+        local co = ResolveCharacterClass(tracker)
+        if not co then
+            return
+        end
+        local state = RestStates[co]
+        local now = os.clock()
+        if not state then
+            state = {
+                Enforcing = true,
+                NextAttempt = 0,
+                Target = target
+            }
+            RestStates[co] = state
+        end
+        state.Enforcing = true
+        local okS, sitting = pcall(function()
+            return co.Sitting == true
+        end)
+        if okS and sitting then
+            return
+        end
+        if not CanRestPose(co) then
+            return
+        end
+        if now < (state.NextAttempt or 0) then
+            return
+        end
+        CallGameMethod(co, "Sit")
+        state.NextAttempt = now + REST_RETRY_INTERVAL
+    end
+
+    -- // Always lay (effect only) -------------------------------------------
+    -- Grants the game's laying effects without ever posing the creature:
+    -- ask the server to enter Lay state through the real Lay remote, hide the
+    -- replicated Lay flag from local input/HUD/pose checks, keep the local Lay
+    -- animation out, and apply the game's own lay stamina regen multiplier on
+    -- the client. Turning it off releases the forced server state only when
+    -- the creature is not naturally laying.
+    local LayStates = setmetatable({}, { __mode = "k" })
+    local LAY_RETRY_INTERVAL = 0.5
+
+    local function DeactivateLayFor(co, state, sendRemote)
+        if not co or not state then
+            return
+        end
+        state.Active = false
+        if state.ShadowInstalled then
+            local okRaw, raw = pcall(rawget, co, "_areReplicatedValuesSynced")
+            if okRaw and raw == state.SyncShadow then
+                if state.OriginalSyncHadRaw then
+                    pcall(function()
+                        co._areReplicatedValuesSynced = state.OriginalSyncRaw
+                    end)
+                else
+                    pcall(function()
+                        co._areReplicatedValuesSynced = nil
+                    end)
+                end
+            end
+            state.ShadowInstalled = false
+            state.SyncShadow = nil
+        end
+        if state.StaminaInstalled then
+            local okRaw, raw = pcall(rawget, co, "_updateStaminaState")
+            if okRaw and raw == state.StaminaWrapper then
+                if state.OriginalUpdateHadRaw then
+                    pcall(function()
+                        co._updateStaminaState = state.OriginalUpdateRaw
+                    end)
+                else
+                    pcall(function()
+                        co._updateStaminaState = nil
+                    end)
+                end
+            end
+            state.StaminaInstalled = false
+            state.StaminaWrapper = nil
+        end
+        if state.ProxyInstalled and state.Tracker then
+            local okClass, currentClass = pcall(function()
+                return state.Tracker.CharacterClass
+            end)
+            if okClass and currentClass == state.ProxyClass then
+                pcall(function()
+                    state.Tracker.CharacterClass = state.OriginalCharacterClass or co
+                end)
+            end
+            if state.ProxyClass then
+                LayProxyOwners[state.ProxyClass] = nil
+            end
+            state.ProxyInstalled = false
+            state.ProxyClass = nil
+            state.OriginalCharacterClass = nil
+        end
+        local okLay, laying = pcall(function()
+            return co.Laying == true
+        end)
+        local okSit, sitting = pcall(function()
+            return co.Sitting == true
+        end)
+        if state.Tracker and not (okLay and laying) and not (okSit and sitting) then
+            local okGlide, gliding = pcall(function()
+                return co.Gliding == true
+            end)
+            if not (okGlide and gliding) then
+                CallGameMethod(state.Tracker, "SetStaminaRegenOverride", nil)
+            end
+        end
+        if state.AttrConn then
+            pcall(function()
+                state.AttrConn:Disconnect()
+            end)
+            state.AttrConn = nil
+        end
+        state.AttrData = nil
+        if sendRemote and state.ForceSent and not (okLay and laying) then
+            FireRemote("Lay", false)
+        end
+        state.ForceSent = false
+        state.ServerLay = false
+        state.NextFire = 0
+        state.Data = nil
+    end
+
+    local function RestoreAllLayEffects()
+        local entries = {}
+        for co, state in pairs(LayStates) do
+            entries[#entries + 1] = { Co = co, State = state }
+        end
+        local currentCo = ResolveCharacterClass(GetStatTracker("StaminaTracker"))
+        for _, entry in ipairs(entries) do
+            DeactivateLayFor(entry.Co, entry.State, entry.Co == currentCo)
+            LayStates[entry.Co] = nil
+        end
+    end
+
+    local function InstallLayAttrListener(co, state, data)
+        if state.AttrData == data then
+            return
+        end
+        if state.AttrConn then
+            pcall(function()
+                state.AttrConn:Disconnect()
+            end)
+            state.AttrConn = nil
+        end
+        state.AttrData = data
+        if not data then
+            return
+        end
+        local okConn, conn = pcall(function()
+            return data:GetAttributeChangedSignal("Lay"):Connect(function()
+                local s = LayStates[co]
+                if not s or not s.Active then
+                    return
+                end
+                local value = data:GetAttribute("Lay")
+                if value == true then
+                    if co.Laying ~= true then
+                        s.ServerLay = true
+                        s.ForceSent = true
+                        -- Clear the replicated flag locally so the client's own
+                        -- pose/HUD/input checks never treat the creature as
+                        -- physically laying. The server keeps its Lay state.
+                        pcall(function()
+                            data:SetAttribute("Lay", nil)
+                        end)
+                    else
+                        s.ServerLay = true
+                    end
+                elseif value == false then
+                    if s.ServerLay then
+                        s.ServerLay = false
+                    end
+                    s.NextFire = 0
+                end
+            end)
+        end)
+        if okConn then
+            state.AttrConn = conn
+        end
+    end
+
+    local function ActivateLayFor(co, state, tracker, data)
+        state.Active = true
+        state.Data = data
+        state.Tracker = tracker
+        if not state.ShadowInstalled then
+            local okRaw, raw = pcall(rawget, co, "_areReplicatedValuesSynced")
+            state.OriginalSyncHadRaw = okRaw and raw ~= nil
+            state.OriginalSyncRaw = okRaw and raw or nil
+            local okRes, orig = pcall(function()
+                return co._areReplicatedValuesSynced
+            end)
+            if okRes and type(orig) == "function" then
+                local shadow
+                shadow = function(self, value, name)
+                    local s = LayStates[self]
+                    if name == "Lay" and s and s.Active and self.Laying ~= true then
+                        return true
+                    end
+                    return orig(self, value, name)
+                end
+                local okSet = pcall(function()
+                    co._areReplicatedValuesSynced = shadow
+                end)
+                if okSet then
+                    state.SyncShadow = shadow
+                    state.ShadowInstalled = true
+                end
+            end
+        end
+        if not state.StaminaInstalled then
+            local okRaw, raw = pcall(rawget, co, "_updateStaminaState")
+            state.OriginalUpdateHadRaw = okRaw and raw ~= nil
+            state.OriginalUpdateRaw = okRaw and raw or nil
+            local okRes, orig = pcall(function()
+                return co._updateStaminaState
+            end)
+            if okRes and type(orig) == "function" then
+                local wrapper
+                wrapper = function(self, ...)
+                    local results = table.pack(orig(self, ...))
+                    local s = LayStates[self]
+                    if s and s.Active and not self.Rolling then
+                        local tr = self.StaminaTracker
+                        if tr then
+                            local okRegen, regen = pcall(function()
+                                return tr:GetRegen()
+                            end)
+                            if okRegen and type(regen) == "number" then
+                                pcall(function()
+                                    tr:SetStaminaRegenOverride(regen * 2)
+                                end)
+                            end
+                        end
+                    end
+                    return table.unpack(results, 1, results.n)
+                end
+                local okSet = pcall(function()
+                    co._updateStaminaState = wrapper
+                end)
+                if okSet then
+                    state.StaminaWrapper = wrapper
+                    state.StaminaInstalled = true
+                end
+            end
+        end
+        if tracker and not state.ProxyInstalled then
+            local okOrig, originalClass = pcall(function()
+                return tracker.CharacterClass
+            end)
+            if not okOrig then
+                originalClass = co
+            end
+            local proxy = setmetatable({}, {
+                __index = function(_, key)
+                    local s = LayStates[co]
+                    if key == "Laying" then
+                        if s and s.Active and not co.Rolling then
+                            return true
+                        end
+                        return co.Laying
+                    end
+                    if key == "Sitting" then
+                        return co.Sitting
+                    end
+                    return co[key]
+                end
+            })
+            local okSet = pcall(function()
+                tracker.CharacterClass = proxy
+            end)
+            if okSet then
+                state.ProxyClass = proxy
+                state.OriginalCharacterClass = originalClass or co
+                state.ProxyInstalled = true
+                LayProxyOwners[proxy] = co
+            end
+        end
+        InstallLayAttrListener(co, state, data)
+    end
+
+    local function EnforceAlwaysLay(character)
+        if not Toggles.AlwaysLay then
+            if next(LayStates) ~= nil then
+                RestoreAllLayEffects()
+            end
+            return
+        end
+        local tracker = GetStatTracker("StaminaTracker", character)
+        local co = ResolveCharacterClass(tracker)
+        if not co then
+            return
+        end
+        for otherCo, otherState in pairs(LayStates) do
+            if otherCo ~= co then
+                DeactivateLayFor(otherCo, otherState, false)
+                LayStates[otherCo] = nil
+            end
+        end
+        local data = GetCharacterDataForClass(co) or GetLocalCharacterData()
+        local state = LayStates[co]
+        if not state then
+            state = {
+                Active = false,
+                ServerLay = false,
+                ForceSent = false,
+                NextFire = 0
+            }
+            LayStates[co] = state
+        end
+        state.Tracker = tracker
+        if not state.Active then
+            ActivateLayFor(co, state, tracker, data)
+        else
+            state.Data = data or state.Data
+            InstallLayAttrListener(co, state, state.Data)
+        end
+        local now = os.clock()
+        if co.Laying == true then
+            if state.Data and state.Data:GetAttribute("Lay") == true then
+                state.ServerLay = true
+            end
+            return
+        end
+        local attr = state.Data and state.Data:GetAttribute("Lay") or nil
+        if attr == true then
+            state.ServerLay = true
+            state.ForceSent = true
+            pcall(function()
+                state.Data:SetAttribute("Lay", nil)
+            end)
+        end
+        if not state.ServerLay and now >= (state.NextFire or 0) then
+            if FireRemote("Lay", true) then
+                state.ForceSent = true
+                state.NextFire = now + LAY_RETRY_INTERVAL
+            end
+        end
+    end
+
+    -- // Instant charge -----------------------------------------------------
+    -- RegisterHits marks a bite as charged (the server applies knockback plus
+    -- the ChargeData multiplier and ailments) when
+    -- ChargeTracker:GetCharge() >= GetMaxCharge(). While enabled, shadow
+    -- GetCharge on the live tracker so it always reports the maximum; the
+    -- real Charge field, meter and cooldown keep running naturally, and
+    -- removing the override returns the tracker to stock behaviour.
+    local ChargeStates = setmetatable({}, { __mode = "k" })
+
+    -- GetCharge is a class method on the ChargeTracker metatable, never an
+    -- instance field, so removing the raw override is the stock state. Always
+    -- clearing it (instead of restoring a captured raw value) also survives a
+    -- hot reload where the previous session's wrapper was still installed.
+    local function ClearInstantChargeOverride(tracker)
+        if not tracker then
+            return
+        end
+        pcall(function()
+            rawset(tracker, "GetCharge", nil)
+        end)
+    end
+
+    local function RestoreAllInstantCharge()
+        for tracker in pairs(ChargeStates) do
+            ClearInstantChargeOverride(tracker)
+            ChargeStates[tracker] = nil
+        end
+    end
+
+    local function EnforceInstantCharge(character)
+        if not Toggles.InstantCharge then
+            if next(ChargeStates) ~= nil then
+                RestoreAllInstantCharge()
+            end
+            return
+        end
+        local tracker = GetStatTracker("ChargeTracker", character)
+        if not tracker or not IsTrackerAlive(tracker) then
+            return
+        end
+        local okDis, disabled = pcall(function()
+            return tracker._disabled
+        end)
+        if okDis and disabled == true then
+            return
+        end
+        local okMax, maxCharge = pcall(function()
+            return tracker.MaxCharge
+        end)
+        if not okMax or type(maxCharge) ~= "number" or maxCharge <= 0 then
+            return
+        end
+        -- Only the live tracker is wrapped; release any tracker left over
+        -- from a previous character or respawn.
+        for otherTracker in pairs(ChargeStates) do
+            if otherTracker ~= tracker then
+                ClearInstantChargeOverride(otherTracker)
+                ChargeStates[otherTracker] = nil
+            end
+        end
+        local state = ChargeStates[tracker]
+        if not state then
+            state = {
+                Wrapper = function(self)
+                    return self.MaxCharge
+                end
+            }
+            ChargeStates[tracker] = state
+        end
+        if rawget(tracker, "GetCharge") ~= state.Wrapper then
+            pcall(function()
+                rawset(tracker, "GetCharge", state.Wrapper)
+            end)
+        end
+    end
+
+    Survival.CaptureSpeedAttribute = CaptureSpeedAttribute
+    Survival.RestoreSpeedAttribute = RestoreSpeedAttribute
+    Survival.CleanupLegacyAttributes = CleanupLegacyAttributes
+    Survival.EnforceAttributes = EnforceAttributes
+    Survival.RestoreForcedStatAttribute = RestoreForcedStatAttribute
+    Survival.RestoreAllForcedAttributes = RestoreAllForcedAttributes
+    Survival.EnforceInfiniteStamina = EnforceInfiniteStamina
+    Survival.EnforceAlwaysSheltered = EnforceAlwaysSheltered
+    Survival.RestoreAllShelterShadows = RestoreAllShelterShadows
+    Survival.EnforceRestPose = EnforceRestPose
+    Survival.RestoreAllRestPoses = RestoreAllRestPoses
+    Survival.EnforceAlwaysLay = EnforceAlwaysLay
+    Survival.RestoreAllLayEffects = RestoreAllLayEffects
+    Survival.EnforceInstantCharge = EnforceInstantCharge
+    Survival.RestoreAllInstantCharge = RestoreAllInstantCharge
 end
 
-local function EnforceAttributes(data)
-    data = data or GetLocalCharacterData()
-    if not data then
-        return
-    end
-
-    if Toggles.InfiniteStamina then
-        SetAttributeOnChange(data, "st", 99999999999999)
-        SetAttributeOnChange(data, "sr", 99999999999999)
-    end
-    if Toggles.InfiniteOxygen then
-        SetAttributeOnChange(data, "Oxygen", 999999999999)
-    end
-    if Toggles.InfiniteMoisture then
-        SetAttributeOnChange(data, "Moisture", 999999999999)
-    end
-    if Toggles.WalkSpeed then
-        CaptureSpeedAttribute(data, "s")
-        SetAttributeOnChange(data, "s", Speeds.Walk)
-    end
-    if Toggles.SprintSpeed then
-        CaptureSpeedAttribute(data, "ss")
-        SetAttributeOnChange(data, "ss", Speeds.Sprint)
-    end
-    if Toggles.FlySpeed then
-        CaptureSpeedAttribute(data, "fs")
-        SetAttributeOnChange(data, "fs", Speeds.Fly)
-    end
-end
-
+-- Keeps the Climber attribute in sync with the toggle and the creature's own
+-- baseline. Never forces the attribute off when the toggle is off.
 local function EnforceClimber(data)
     data = data or GetClimberData()
     if not data then
@@ -1850,9 +3184,10 @@ end
 -- COS shows two oxygen meters: the legacy Default bar labelled BREATH and the
 -- newer Oxygen bar labelled OXYGEN. Some creatures also have a Breath ability
 -- meter named Breath (also labelled BREATH); that one belongs to the ability
--- and must stay visible. The moisture bar is labelled MOISTURE. Every matched
--- stat bar is hidden while the matching infinite stat is enabled, then
--- restored to the state the game last wanted it in.
+-- and is hidden only while Infinite Oxygen is on, then restored when it is
+-- switched off. The moisture bar is labelled MOISTURE. Every matched stat bar
+-- is hidden while the matching infinite stat is enabled, then restored to the
+-- state the game last wanted it in.
 local HUDHiddenBars = {}
 local HUDBarsHidden = false
 
@@ -1885,6 +3220,10 @@ local function GetBarsByKind(barsFrame, kind)
             elseif kind == "Moisture" then
                 matched = string.find(barName, "MOISTURE", 1, true) ~= nil
                     or string.find(label, "MOISTURE", 1, true) ~= nil
+            elseif kind == "Breath" then
+                -- Ability bar named "Breath" (label BREATH). Do not match the
+                -- legacy Default oxygen bar, which only shares the label.
+                matched = barName == "BREATH"
             end
             if matched then
                 matches[#matches + 1] = bar
@@ -1908,7 +3247,8 @@ local function RefreshHUDBarCache(hudGui)
         if barsFrame then
             HUDBarCache[frameName] = {
                 Oxygen = GetBarsByKind(barsFrame, "Oxygen"),
-                Moisture = GetBarsByKind(barsFrame, "Moisture")
+                Moisture = GetBarsByKind(barsFrame, "Moisture"),
+                Breath = GetBarsByKind(barsFrame, "Breath")
             }
         end
     end
@@ -1935,7 +3275,9 @@ local function GetHUDBarCache(hudGui)
     end
 
     for _, entry in pairs(HUDBarCache) do
-        if HUDBarListStale(entry.Oxygen or {}) or HUDBarListStale(entry.Moisture or {}) then
+        if HUDBarListStale(entry.Oxygen or {})
+            or HUDBarListStale(entry.Moisture or {})
+            or HUDBarListStale(entry.Breath or {}) then
             RefreshHUDBarCache(hudGui)
             break
         end
@@ -2019,15 +3361,24 @@ local function EnforceHUDVisibility()
             HUDHiddenBars[bar] = nil
         end
     end
+    local data = GetLocalCharacterData()
+    local oxygenPresent = data ~= nil and data:GetAttribute("Oxygen") ~= nil
+    local moisturePresent = data ~= nil and data:GetAttribute("Moisture") ~= nil
+    local hideOxygen = Toggles.InfiniteOxygen or not oxygenPresent
+    local hideMoisture = Toggles.InfiniteMoisture or not moisturePresent
+    local hideBreath = Toggles.InfiniteOxygen == true
     local cache = GetHUDBarCache(hudGui)
     for _, frameName in ipairs({ "Other", "Mobile" }) do
         local cached = cache[frameName]
         if cached then
             for _, bar in ipairs(cached.Oxygen or {}) do
-                SetHUDHidden(bar, Toggles.InfiniteOxygen)
+                SetHUDHidden(bar, hideOxygen)
             end
             for _, bar in ipairs(cached.Moisture or {}) do
-                SetHUDHidden(bar, Toggles.InfiniteMoisture)
+                SetHUDHidden(bar, hideMoisture)
+            end
+            for _, bar in ipairs(cached.Breath or {}) do
+                SetHUDHidden(bar, hideBreath)
             end
         end
     end
@@ -4451,6 +5802,21 @@ CleanupSession = function()
         SetClimberState(false)
     end)
     pcall(function()
+        Survival.RestoreAllForcedAttributes()
+    end)
+    pcall(function()
+        Survival.RestoreAllShelterShadows()
+    end)
+    pcall(function()
+        Survival.RestoreAllRestPoses()
+    end)
+    pcall(function()
+        Survival.RestoreAllLayEffects()
+    end)
+    pcall(function()
+        Survival.RestoreAllInstantCharge()
+    end)
+    pcall(function()
         FireHideScent(false)
     end)
 
@@ -4580,11 +5946,16 @@ TrackConnection(RunService.Heartbeat:Connect(function()
         NextMinimapUpdate = 0
     end
 
-    local _, localData = GetLocalCharacterAndData()
+    local localCharacter, localData = GetLocalCharacterAndData()
     if localData then
         EnforceClimber(localData)
-        EnforceAttributes(localData)
+        Survival.EnforceAttributes(localData)
     end
+    Survival.EnforceInfiniteStamina(localCharacter)
+    Survival.EnforceAlwaysSheltered(localCharacter, localData)
+    Survival.EnforceAlwaysLay(localCharacter)
+    Survival.EnforceRestPose(localCharacter)
+    Survival.EnforceInstantCharge(localCharacter)
 
     if now >= (Safety.NextSafetyTick or 0) then
         Safety.NextSafetyTick = now + 0.1
@@ -4617,11 +5988,7 @@ TrackConnection(RunService.Heartbeat:Connect(function()
     end
 
     UpdateESP()
-    if Toggles.InfiniteOxygen or Toggles.InfiniteMoisture then
-        EnforceHUDVisibility()
-    elseif HUDBarsHidden then
-        RestoreHUDVisibility()
-    end
+    EnforceHUDVisibility()
     UpdateAnimationStatus(false)
     ANIMATION_SWAP.Enforce()
     ANIMATION_SWAP.UpdateStatus(false)
@@ -4786,7 +6153,7 @@ local function BuildUI()
         )
         tab:CreateKeybindButton(
             "RETURN TO MENU KEYBIND",
-            "Optional hotkey that triggers Instant Menu while INSTANT_MENU is enabled. Default J; clear it with X to leave the row unbound, or use the RETURN button directly.",
+            "Optional Instant Menu keybind (default J). Clear with X.",
             {
                 Key = KeybindToEnum(Keybinds.InstantReturn),
                 Required = false,
@@ -4819,9 +6186,9 @@ local function BuildUI()
             BindToggle("WalkSpeed", function(state)
                 local data = GetLocalCharacterData()
                 if state then
-                    CaptureSpeedAttribute(data, "s")
+                    Survival.CaptureSpeedAttribute(data, "s")
                 else
-                    RestoreSpeedAttribute("s")
+                    Survival.RestoreSpeedAttribute("s")
                 end
             end),
             function(value)
@@ -4842,9 +6209,9 @@ local function BuildUI()
             BindToggle("SprintSpeed", function(state)
                 local data = GetLocalCharacterData()
                 if state then
-                    CaptureSpeedAttribute(data, "ss")
+                    Survival.CaptureSpeedAttribute(data, "ss")
                 else
-                    RestoreSpeedAttribute("ss")
+                    Survival.RestoreSpeedAttribute("ss")
                 end
             end),
             function(value)
@@ -4865,9 +6232,9 @@ local function BuildUI()
             BindToggle("FlySpeed", function(state)
                 local data = GetLocalCharacterData()
                 if state then
-                    CaptureSpeedAttribute(data, "fs")
+                    Survival.CaptureSpeedAttribute(data, "fs")
                 else
-                    RestoreSpeedAttribute("fs")
+                    Survival.RestoreSpeedAttribute("fs")
                 end
             end),
             function(value)
@@ -4883,7 +6250,7 @@ local function BuildUI()
         local exploitFlyControl
         exploitFlyControl = tab:CreateToggleWithInput(
             "EXPLOIT_FLY",
-            "Camera-relative CFrame flight. Hold W/A/S/D, Space to rise, LeftShift to sink.",
+            "Camera-relative CFrame flight. WASD moves, Space rises, Shift sinks.",
             Toggles.ExploitFly,
             Speeds.ExploitFly,
             function(state)
@@ -4912,24 +6279,77 @@ local function BuildUI()
         tab:CreateSectionLabel("CORE STATS")
         tab:CreateToggle(
             "INFINITE_STAMINA",
-            "Keep stamina and stamina regeneration at a very high value.",
+            "Refills the game's stamina tracker every frame to keep current stamina full. Never edits st or sr.",
             Toggles.InfiniteStamina,
-            BindToggle("InfiniteStamina")
+            BindToggle("InfiniteStamina", function(state)
+                if state then
+                    Survival.EnforceInfiniteStamina()
+                end
+            end)
         )
         tab:CreateToggle(
             "INFINITE_OXYGEN",
-            "Keep the Oxygen attribute at a very high value and hide the OXYGEN and BREATH oxygen meters while enabled. Breath ability bars stay visible.",
+            "Maxes Oxygen and hides oxygen meters plus the Breath ability bar. Off restores the original value.",
             Toggles.InfiniteOxygen,
-            BindToggle("InfiniteOxygen", function()
+            BindToggle("InfiniteOxygen", function(state)
+                if state then
+                    Survival.EnforceAttributes()
+                else
+                    Survival.RestoreForcedStatAttribute("Oxygen")
+                end
                 EnforceHUDVisibility()
             end)
         )
         tab:CreateToggle(
             "INFINITE_MOISTURE",
-            "Keep the Moisture attribute at a very high value and hide the MOISTURE bar while enabled.",
+            "Maxes Moisture and hides its bar. Off restores the original value, or removes it if absent.",
             Toggles.InfiniteMoisture,
-            BindToggle("InfiniteMoisture", function()
+            BindToggle("InfiniteMoisture", function(state)
+                if state then
+                    Survival.EnforceAttributes()
+                else
+                    Survival.RestoreForcedStatAttribute("Moisture")
+                end
                 EnforceHUDVisibility()
+            end)
+        )
+        tab:CreateToggle(
+            "INSTANT_CHARGE",
+            "Every bite counts as a full-charge ram with knockback and charge bonus. Requires a Charge ability.",
+            Toggles.InstantCharge,
+            BindToggle("InstantCharge", function()
+                Survival.EnforceInstantCharge()
+            end)
+        )
+
+        tab:CreateSectionLabel("PHYSICAL STATE")
+        tab:CreateToggle(
+            "ALWAYS_SHELTERED",
+            "Forces the game's shelter check to true and syncs the server. Off restores natural shelter.",
+            Toggles.AlwaysSheltered,
+            BindToggle("AlwaysSheltered", function(state)
+                if state then
+                    Survival.EnforceAlwaysSheltered()
+                else
+                    Survival.RestoreAllShelterShadows()
+                end
+            end)
+        )
+        tab:CreateToggle(
+            "ALWAYS_LAY",
+            "Grants the lay buffs and server Lay effect without laying down. Overrides ALWAYS_SIT.",
+            Toggles.AlwaysLay,
+            BindToggle("AlwaysLay", function()
+                Survival.EnforceAlwaysLay()
+                Survival.EnforceRestPose()
+            end)
+        )
+        tab:CreateToggle(
+            "ALWAYS_SIT",
+            "Makes the creature physically sit when grounded and still. Ignored while ALWAYS_LAY is on.",
+            Toggles.AlwaysSit,
+            BindToggle("AlwaysSit", function()
+                Survival.EnforceRestPose()
             end)
         )
 
@@ -5007,7 +6427,7 @@ local function BuildUI()
         tab:CreateSectionLabel("SELF AILMENT")
         tab:CreateButton(
             "SELF_POISON",
-            "Fire SelfAilment with Poison. The server accepts Poison, so this is useful for testing ailment interactions and recovery timing. It does not progress Burn, Bleed, or Shock recovery missions.",
+            "Fire SelfAilment with Poison to test ailment interactions and recovery timing.",
             function()
                 local ok = FireRemote("SelfAilment", "Poison")
                 SafeSetStatus(ok and "SELF_POISON" or "SELF_POISON_FAILED")
@@ -5017,7 +6437,7 @@ local function BuildUI()
         tab:CreateSectionLabel("CONTROL CLEANSE")
         tab:CreateToggle(
             "ANTI_WING_SHRED",
-            "Hide ShreddedWings, Shock, Freeze, StickyTar/StickyTrap, and weather takeoff penalties from the client's ailment reads so flight and takeoff stay enabled even while the server keeps the ailment.",
+            "Hide ShreddedWings, Shock, Freeze, and sticky takeoff penalties from client ailment reads.",
             Toggles.AntiWingShred,
             BindToggle("AntiWingShred", function()
                 Safety.RefreshNamecallHook()
@@ -5025,7 +6445,7 @@ local function BuildUI()
         )
         tab:CreateToggle(
             "ANTI_BROKEN_LEGS",
-            "Hide DisableSpacebar (shown as BrokenLegs), Freeze, Shock, StickyTar, and StickyTrap from the client's ailment reads so jump and fly input stays enabled.",
+            "Hide BrokenLegs, Freeze, Shock, and sticky effects from client reads so jump and fly stay enabled.",
             Toggles.AntiBrokenLegs,
             BindToggle("AntiBrokenLegs", function()
                 Safety.RefreshNamecallHook()
@@ -5033,7 +6453,7 @@ local function BuildUI()
         )
         tab:CreateToggle(
             "ANTI_TORN_LIGAMENTS",
-            "Hide TornLigaments from the client's ailment reads so walk speed and stamina regeneration are not reduced.",
+            "Hide TornLigaments from client reads so walk speed and stamina regen stay full.",
             Toggles.AntiTornLigaments,
             BindToggle("AntiTornLigaments", function()
                 Safety.RefreshNamecallHook()
@@ -5041,7 +6461,7 @@ local function BuildUI()
         )
         tab:CreateToggle(
             "CLEANSE_MOVEMENT_DEBUFFS",
-            "Block the effects of every curated movement/control debuff by hiding it from the client's ailment reads while the server keeps it active: StickyTrap, StickyTar, Injury, Slowed, Chilled, Gale, StolenSpeed, Inked, TangledKelp, Freeze, Shock, ShreddedWings, DisableSpacebar, TornLigaments, Confusion, DazzlingFlash, Necropoison, and weather takeoff penalties. Nothing is deleted. Sleep and Drowsy are excluded because their sleep trigger and critical-hit effect are server-side and cannot be fully blocked.",
+            "Hide curated movement and control debuffs from client ailment reads while the server keeps them.",
             Toggles.CleanseMovementDebuffs,
             BindToggle("CleanseMovementDebuffs", function()
                 Safety.RefreshNamecallHook()
@@ -5051,7 +6471,7 @@ local function BuildUI()
         tab:CreateSectionLabel("WORLD SAFETY")
         tab:CreateToggle(
             "OOB_WATCHDOG",
-            "Block OutOfBoundsSelfDamage and SelfDespawn on both the direct FireServer path and the RemoteUtils wrapper path, clear the OutOfBounds ailment, and retry the remote removal automatically. This is the continuous replacement for the old one-shot removal.",
+            "Block OutOfBounds damage and despawn, clear the ailment, and retry remote removal automatically.",
             Toggles.OOBWatchdog,
             BindToggle("OOBWatchdog", function(state)
                 Safety.RefreshNamecallHook()
@@ -5061,7 +6481,7 @@ local function BuildUI()
         )
         tab:CreateToggle(
             "HAZARD_IMMUNITY",
-            "Block client-reported environmental self-damage calls before they reach the server: lava, acid, corruption, heatwave, snow piles, drowning, tar pits, hostile thorns, tornadoes, hurricanes, lightning, meteors, wind blasts, and any other hazard remote ending in SelfDamage. This covers both direct FireServer calls and the RemoteUtils wrapper path the game actually uses. Combat, ability, NPC, and player damage use separate remotes and are unaffected.",
+            "Block client-reported hazard self-damage; combat and ability damage still apply.",
             Toggles.HazardImmunity,
             BindToggle("HazardImmunity", function(state)
                 Safety.RefreshNamecallHook()
@@ -5080,8 +6500,8 @@ local function BuildUI()
         )
         tab:CreateReadMeCard(
             "SURVIVAL NOTE",
-            "Infinite stats are enforced every frame and persist while their toggles remain on. The game may reset attributes on respawn; the heartbeat reapplies them automatically.",
-            82
+            "Infinite Stamina refills the real tracker every frame without editing st/sr. Infinite Oxygen and Moisture restore the creature's own values when off (absent stats stay removed); Infinite Oxygen also hides oxygen meters and the Breath ability bar. INSTANT_CHARGE makes every bite a full-charge ram (knockback and charge bonus) and only affects creatures with a Charge ability. ALWAYS_LAY grants lay buffs and server Lay state without laying down and overrides ALWAYS_SIT. ALWAYS_SHELTERED forces and syncs the shelter check.",
+            164
         )
     end)
 
@@ -5090,7 +6510,7 @@ local function BuildUI()
         tab:CreateSectionLabel("OUTLINE ESP")
         tab:CreateToggleWithColor(
             "OUTLINE_ESP",
-            "Draw a true Highlight outline, floating info panel, and health bar around every other creature.",
+            "Draw Highlight outline, floating info panel, and health bar on other creatures.",
             Toggles.OutlineESP,
             ESPColors.Outline,
             function(state)
@@ -5171,7 +6591,7 @@ local function BuildUI()
         tab:CreateSectionLabel("MINIMAP")
         tab:CreateToggle(
             "MINIMAP_ESP",
-            "Force every other player's minimap visibility to Everyone while enabled, then restore their original value.",
+            "Force other players' minimap to Everyone; local player and original values stay untouched.",
             Toggles.MinimapESP,
             function(state)
                 Toggles.MinimapESP = state
@@ -5633,7 +7053,7 @@ local function BuildUI()
 
         tab:CreateButton(
             "RESTORE_ORIGINAL_ANIMATIONS",
-            "Stop the preview or pack replacement and return the current creature to its own animation set.",
+            "Stop preview or pack replacement and restore this creature's own animations.",
             function()
                 RestoreOriginalAnimations()
                 SafeSetStatus("ANIMATION_RESTORED")
@@ -5932,7 +7352,7 @@ local function BuildUI()
         tab:CreateSectionLabel("RAGDOLL CONTROLS")
         tab:CreateKeybindButton(
             "RAGDOLL TOGGLE",
-            "Toggle ragdoll on or off. While ragdolled the creature uses its idle pose and real physics; toggle again to stand up and restore control. Unbound by default: click the key chip to assign a key, or use the TOGGLE button.",
+            "Toggle ragdoll with idle pose and real physics.",
             {
                 Key = KeybindToEnum(Keybinds.RagdollToggle),
                 Required = false,
